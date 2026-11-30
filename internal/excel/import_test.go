@@ -245,3 +245,37 @@ func TestImportRows_CellLevelCorruptionRejectsWholeBook(t *testing.T) {
 		t.Fatalf("неверные данные здоровой книги: %v", rows)
 	}
 }
+
+func TestImportSheetRows_ByName(t *testing.T) {
+	f := excelize.NewFile()
+	defer closeBook(f)
+	_, err := f.NewSheet("Позиции")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetCellValue("Sheet1", "A1", "ПервыйЛист"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetCellValue("Позиции", "A1", "Товар"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetCellValue("Позиции", "B1", "10"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "multi.xlsx")
+	if err := f.SaveAs(path); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := ImportSheetRows(path, "Позиции")
+	if err != nil {
+		t.Fatalf("ImportSheetRows(Позиции): %v", err)
+	}
+	if len(rows) != 1 || rows[0][0] != "Товар" || rows[0][1] != "10" {
+		t.Fatalf("неожиданные строки листа Позиции: %v", rows)
+	}
+
+	if _, err := ImportSheetRows(path, "НетТакогоЛиста"); err == nil {
+		t.Fatal("ожидалась ошибка для несуществующего листа")
+	}
+}

@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -59,6 +60,28 @@ func completeOpenAI(ctx context.Context, hc *http.Client, rm ResolvedModel, req 
 
 	headers := map[string]string{"Authorization": "Bearer " + rm.Endpoint.APIKey}
 	data, err := postJSON(ctx, hc, "openai", url, body, headers, rm.Endpoint.Headers)
+	if err != nil && rm.Endpoint.Kind == KindCompatible {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
+			lowBody := strings.ToLower(apiErr.Body)
+			retry := false
+			if req.JSON && strings.Contains(lowBody, "response_format") {
+				// Локальные серверы (например LM Studio / llama.cpp) принимают только
+				// json_schema или text и отклоняют json_object; повторяем без него.
+				delete(body, "response_format")
+				retry = true
+			}
+			if strings.Contains(lowBody, "context") || strings.Contains(lowBody, "n_ctx") {
+				// Если сумма prompt + max_tokens превышает окно контекста локальной модели,
+				// убираем жёсткий max_tokens, чтобы локальный сервер не отклонял запрос.
+				delete(body, "max_tokens")
+				retry = true
+			}
+			if retry {
+				data, err = postJSON(ctx, hc, "openai", url, body, headers, rm.Endpoint.Headers)
+			}
+		}
+	}
 	if err != nil {
 		return ChatResponse{}, err
 	}

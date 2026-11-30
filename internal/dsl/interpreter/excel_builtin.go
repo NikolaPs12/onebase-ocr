@@ -16,18 +16,9 @@ func init() {
 	builtins["importexcel"] = builtinImportExcel
 }
 
-// builtinImportExcel(путь)
-// Читает первый лист книги .xlsx и возвращает Массив Массивов строк: внешний
-// элемент — строка книги, внутренний — ячейки. Заголовок (первая строка) НЕ
-// отделяется: где у файла шапка, знает прикладной код, а не платформа.
-//
-// Значения приходят текстом. У ячейки Excel формат и значение живут отдельно, и
-// автоматическое приведение молча портит ровно то, что чаще всего и грузят:
-// код с ведущими нулями, дату в чужом формате, число, записанное строкой.
-// Приводит прикладной код — он один знает, что за колонка перед ним (#1470).
-//
-// Путь проходит ту же файловую песочницу, что ЧтениеТекста: в demo-режиме
-// обработка не должна читать книгу за пределами каталога базы.
+// builtinImportExcel(путь[, имяЛиста])
+// Читает первый лист книги .xlsx (или указанный лист имяЛиста) и возвращает
+// Массив Массивов строк: внешний элемент — строка книги, внутренний — ячейки.
 func builtinImportExcel(args []any, file string, line int) (any, error) {
 	if len(args) < 1 {
 		return nil, i18nerr.New("ПрочитатьExcel: ожидается аргумент Путь (Строка)")
@@ -39,8 +30,16 @@ func builtinImportExcel(args []any, file string, line int) (any, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, i18nerr.New("ПрочитатьExcel: путь не задан")
 	}
+	sheetName := ""
+	if len(args) >= 2 && args[1] != nil {
+		s, ok := args[1].(string)
+		if !ok {
+			return nil, i18nerr.New("ПрочитатьExcel: второй аргумент (ИмяЛиста) должен быть Строкой")
+		}
+		sheetName = strings.TrimSpace(s)
+	}
 	safe := safePathOrRaise("ПрочитатьExcel", path)
-	rows, err := excel.ImportRows(safe)
+	rows, err := excel.ImportSheetRows(safe, sheetName)
 	if err != nil {
 		return nil, i18nerr.Wrapf(err, "ПрочитатьExcel")
 	}

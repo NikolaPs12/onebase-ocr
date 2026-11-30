@@ -1,0 +1,26 @@
+{
+  "paths": {
+    "input_dir": "./inbox",
+    "output_dir": "./out",
+    "archive_dir": "./archive",
+    "error_dir": "./errors"
+  },
+  "scan": {
+    "recursive": false,
+    "concurrency": 2,
+    "watch": false,
+    "poll_interval_sec": 10
+  },
+  "ocr": {
+    "force_vision": false,
+    "hybrid_pdf": false,
+    "two_stage_ocr": false,
+    "verify_ocr": false
+  },
+  "export": {
+    "mode": "per_file",
+    "write_json": false,
+    "strict": false
+  },
+  "llm_config_file": "./llm.json"
+}

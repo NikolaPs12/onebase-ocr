@@ -1,0 +1,43 @@
+{
+  "enabled": true,
+  "endpoints": [
+    {
+      "name": "openai",
+      "kind": "openai",
+      "api_key": "env:OPENAI_API_KEY",
+      "timeout_sec": 120
+    },
+    {
+      "name": "lmstudio",
+      "kind": "compatible",
+      "base_url": "http://127.0.0.1:1234/v1",
+      "api_key": "lm-studio",
+      "timeout_sec": 180
+    }
+  ],
+  "models": [
+    {
+      "name": "gpt-4o-mini",
+      "endpoint": "openai",
+      "vision": true,
+      "max_tokens": 4096
+    },
+    {
+      "name": "glm-ocr",
+      "endpoint": "lmstudio",
+      "vision": true,
+      "max_tokens": 4096
+    }
+  ],
+  "profiles": [
+    {
+      "task": "документы",
+      "models": ["gpt-4o-mini", "glm-ocr"]
+    },
+    {
+      "task": "анализ",
+      "models": ["gpt-4o-mini"]
+    }
+  ],
+  "default_profile": "документы"
+}

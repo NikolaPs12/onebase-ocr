@@ -1,11 +1,15 @@
 package interpreter
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ivantit66/onebase/internal/dococr"
+	"github.com/ivantit66/onebase/internal/llm"
 )
 
 // AIRequest — запрос к ИИ-помощнику из DSL. Если ImageB64 непуст, это
@@ -113,16 +117,139 @@ func NewLLMFunctions(ai AIAssistant) map[string]any {
 		return recognize(b64, mime, prompt), nil
 	})
 
+	распознатьПервичныйДокумент := BuiltinFunc(func(args []any, file string, line int) (any, error) {
+		ensure()
+		path := strArg(args, 0)
+		if path == "" {
+			panic(userError{Msg: "РаспознатьПервичныйДокумент: не указан путь к файлу"})
+		}
+		excelPath := ""
+		if len(args) >= 2 {
+			excelPath = strArg(args, 1)
+		}
+		rec := dococr.NewRecognizer(&aiDocClient{ai: ai}, dococr.Options{})
+		doc, err := rec.RecognizeFile(context.Background(), path)
+		if err != nil {
+			panic(userError{Msg: "РаспознатьПервичныйДокумент: " + err.Error()})
+		}
+		if excelPath != "" {
+			xlsxBytes, err := dococr.ExportDocumentExcel(doc)
+			if err != nil {
+				panic(userError{Msg: "РаспознатьПервичныйДокумент: ошибка формирования Excel: " + err.Error()})
+			}
+			if err := os.WriteFile(excelPath, xlsxBytes, 0o600); err != nil {
+				panic(userError{Msg: "РаспознатьПервичныйДокумент: не удалось записать Excel: " + err.Error()})
+			}
+		}
+		return docToStruct(doc, excelPath), nil
+	})
+
 	return map[string]any{
-		"ЗапросИИ":              запросИИ,
-		"AIQuery":               запросИИ,
-		"ЗапросИИДжейсон":       запросИИДжейсон,
-		"AIQueryJSON":           запросИИДжейсон,
-		"РаспознатьДокумент":    распознатьДокумент,
-		"RecognizeDocument":     распознатьДокумент,
-		"РаспознатьИзображение": распознатьИзображение,
-		"RecognizeImage":        распознатьИзображение,
+		"ЗапросИИ":                    запросИИ,
+		"AIQuery":                     запросИИ,
+		"ЗапросИИДжейсон":             запросИИДжейсон,
+		"AIQueryJSON":                 запросИИДжейсон,
+		"РаспознатьДокумент":          распознатьДокумент,
+		"RecognizeDocument":           распознатьДокумент,
+		"РаспознатьИзображение":       распознатьИзображение,
+		"RecognizeImage":              распознатьИзображение,
+		"РаспознатьПервичныйДокумент": распознатьПервичныйДокумент,
+		"RecognizeAccountingDoc":      распознатьПервичныйДокумент,
 	}
+}
+
+type aiDocClient struct {
+	ai AIAssistant
+}
+
+func (c *aiDocClient) Run(_ context.Context, task string, req llm.ChatRequest) (llm.ChatResponse, error) {
+	var prompt, b64, mime string
+	for _, m := range req.Messages {
+		for _, p := range m.Parts {
+			if p.ImageB64 != "" {
+				b64 = p.ImageB64
+				mime = p.MimeType
+			} else if p.Text != "" {
+				if prompt != "" {
+					prompt += "\n"
+				}
+				prompt += p.Text
+			}
+		}
+	}
+	text, err := c.ai.Ask(AIRequest{
+		Task:        task,
+		System:      req.System,
+		Prompt:      prompt,
+		JSON:        req.JSON,
+		Temperature: req.Temperature,
+		ImageB64:    b64,
+		MimeType:    mime,
+	})
+	if err != nil {
+		return llm.ChatResponse{}, err
+	}
+	return llm.ChatResponse{Text: text}, nil
+}
+
+func counterpartyToStruct(p dococr.Counterparty) *Struct {
+	return NewStructFromMap(map[string]any{
+		"Наименование":  p.Name,
+		"ИНН":           p.INN,
+		"КПП":           p.KPP,
+		"ОГРН":          p.OGRN,
+		"БИК":           p.BIK,
+		"РасчетныйСчет": p.Account,
+		"Банк":          p.BankName,
+		"Адрес":         p.Address,
+	})
+}
+
+func docToStruct(doc *dococr.Document, excelPath string) *Struct {
+	items := make([]any, 0, len(doc.Items))
+	for _, it := range doc.Items {
+		items = append(items, NewStructFromMap(map[string]any{
+			"НомерСтроки":      float64(it.LineNo),
+			"Наименование":     it.Name,
+			"Артикул":          it.Article,
+			"ЕдиницаИзмерения": it.Unit,
+			"Количество":       it.Quantity,
+			"Цена":             it.Price,
+			"СтавкаНДС":        it.VATRate,
+			"СуммаБезНДС":      it.AmountWithoutVAT,
+			"СуммаНДС":         it.VATAmount,
+			"СуммаСНДС":        it.AmountWithVAT,
+		}))
+	}
+
+	warnings := make([]any, 0, len(doc.Warnings))
+	for _, w := range doc.Warnings {
+		warnings = append(warnings, NewStructFromMap(map[string]any{
+			"Уровень":   string(w.Severity),
+			"Код":       w.Code,
+			"Поле":      w.Field,
+			"Строка":    float64(w.Row),
+			"Сообщение": w.Message,
+		}))
+	}
+
+	return NewStructFromMap(map[string]any{
+		"ТипДокумента":      string(doc.Header.DocType),
+		"Номер":             doc.Header.Number,
+		"Дата":              doc.Header.Date,
+		"Валюта":            doc.Header.Currency,
+		"Продавец":          counterpartyToStruct(doc.Header.Seller),
+		"Покупатель":        counterpartyToStruct(doc.Header.Buyer),
+		"Договор":           doc.Header.Contract,
+		"НазначениеПлатежа": doc.Header.PaymentPurpose,
+		"СуммаБезНДС":       doc.Header.Totals.AmountWithoutVAT,
+		"СуммаНДС":          doc.Header.Totals.VATAmount,
+		"ВсегоСНДС":         doc.Header.Totals.TotalWithVAT,
+		"Позиции":           NewArray(items),
+		"СтатусСверки":      string(doc.ValidationStatus),
+		"Предупреждения":    NewArray(warnings),
+		"ФайлExcel":         excelPath,
+	})
 }
 
 // mimeByExt угадывает MIME по расширению файла для vision-вызова.

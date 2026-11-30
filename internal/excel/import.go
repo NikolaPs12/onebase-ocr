@@ -31,9 +31,15 @@ var (
 
 // ImportRows reads the first worksheet as formatted text, including its header.
 // Short rows are padded to the widest row; leading zeroes remain intact.
+func ImportRows(filename string) ([][]string, error) {
+	return ImportSheetRows(filename, "")
+}
+
+// ImportSheetRows reads the named worksheet (or the first sheet when sheetName
+// is empty) as formatted text, including its header.
 // Validate the ZIP and actual row/cell coordinates before excelize materializes
 // any cells: a tiny sparse sheet can otherwise expand into a huge rectangle.
-func ImportRows(filename string) ([][]string, error) {
+func ImportSheetRows(filename, sheetName string) ([][]string, error) {
 	input, err := os.Open(filename)
 	if err != nil {
 		return nil, err
@@ -67,7 +73,21 @@ func ImportRows(filename string) ([][]string, error) {
 	if len(sheets) == 0 {
 		return nil, errImportXML
 	}
-	return readImportRows(f, sheets[0])
+	target := sheets[0]
+	if sheetName != "" {
+		found := ""
+		for _, s := range sheets {
+			if strings.EqualFold(s, sheetName) {
+				found = s
+				break
+			}
+		}
+		if found == "" {
+			return nil, i18nerr.Errorf("Excel: лист %q не найден", sheetName)
+		}
+		target = found
+	}
+	return readImportRows(f, target)
 }
 
 func readImportRows(f *excelize.File, sheetName string) (out [][]string, err error) {

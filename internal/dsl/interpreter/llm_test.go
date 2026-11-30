@@ -1,6 +1,8 @@
 package interpreter_test
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -86,4 +88,38 @@ func TestИИНеНастроен(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, strings.HasPrefix(msg, "caught:"))
 	assert.Contains(t, msg, "не настроен")
+}
+
+func TestРаспознатьПервичныйДокумент(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "act.png")
+	xlsxPath := filepath.Join(dir, "act.xlsx")
+	require.NoError(t, os.WriteFile(imgPath, []byte("pngdata"), 0o600))
+
+	ai := &stubAI{
+		configured: true,
+		reply: `{
+			"header": {
+				"doc_type": "Акт",
+				"number": "А-15",
+				"date": "2026-07-10",
+				"seller": {"name": "ООО Сервис", "inn": "7707083893"},
+				"totals": {"amount_without_vat": "500.00", "vat_amount": "0", "total_with_vat": "500.00"}
+			},
+			"items": [
+				{"line_no": 1, "name": "Настройка 1С", "quantity": "1", "price": "500.00", "vat_rate": "Без НДС", "amount_without_vat": "500.00", "vat_amount": "0", "amount_with_vat": "500.00"}
+			]
+		}`,
+	}
+
+	src := `Процедура Тест()
+  Рез = РаспознатьПервичныйДокумент("` + strings.ReplaceAll(imgPath, `\`, `\\`) + `", "` + strings.ReplaceAll(xlsxPath, `\`, `\\`) + `");
+  Возврат Рез.Номер + "|" + Рез.СтатусСверки + "|" + Строка(Рез.ВсегоСНДС);
+КонецПроцедуры`
+	result := runHTTPSrc(t, src, interpreter.NewLLMFunctions(ai))
+	assert.Equal(t, "А-15|ok|500", result)
+	assert.Equal(t, "документы", ai.last.Task)
+	assert.True(t, ai.last.JSON)
+	_, err := os.Stat(xlsxPath)
+	require.NoError(t, err)
 }

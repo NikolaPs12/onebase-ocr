@@ -88,6 +88,7 @@ func (b *buffer) reload() (bool, error) {
 			b.eof = true
 			return false, err
 		}
+		b.eof = true
 		_ = b.errorf("malformed PDF: reading at offset %d: %v", b.offset, err)
 		return false, err
 	}

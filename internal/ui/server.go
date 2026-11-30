@@ -646,6 +646,13 @@ func (s *Server) Mount(r chi.Router) {
 	r.Post("/ui/ai/chat", s.aiChat)
 	// Подтверждённое действие ИИ-чата (создание черновика) — план 51, фаза 2.
 	r.Post("/ui/ai/action", s.aiActionRun)
+
+	// OCR первичных бухгалтерских документов (сканы/PDF → JSON / Excel / черновик).
+	r.Get("/ui/ocr", s.ocrPage)
+	r.Get("/ui/ocr/local-models", s.ocrLocalModels)
+	r.Post("/ui/ocr/recognize", s.ocrRecognize)
+	r.Post("/ui/ocr/export", s.ocrExportExcel)
+	r.Post("/ui/ocr/draft", s.ocrCreateDraft)
 }
 
 // MountDebug registers debug API routes gated by an internal shared token

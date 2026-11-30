@@ -1,6 +1,8 @@
 # Binaries
 /onebase
 /onebase.exe
+/onebase-ocr
+onebase-ocr.exe
 # `go build ./tools/<имя>` кладёт бинарь в корень репозитория, и `git add -A`
 # заметает его в индекс — так в PR #1141 уехало 4 МБ ELF.
 /backlogsweep

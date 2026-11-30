@@ -118,11 +118,13 @@ func (p SandboxProfile) Vars() map[string]any {
 		}
 	}
 	if p.DenyFile {
-		// РаспознатьДокумент/RecognizeDocument читают файл — закрываем и при
-		// запрете только файлов (профиль DenyNet=false, DenyFile=true).
+		// РаспознатьДокумент/RecognizeDocument и РаспознатьПервичныйДокумент читают/пишут файлы —
+		// закрываем их при запрете файлов (профиль DenyNet=false, DenyFile=true).
 		deny := llmDenyFn("файловые операции запрещены в этом режиме (песочница)")
 		m["РаспознатьДокумент"] = deny
 		m["RecognizeDocument"] = deny
+		m["РаспознатьПервичныйДокумент"] = deny
+		m["RecognizeAccountingDoc"] = deny
 	}
 	return m
 }

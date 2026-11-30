@@ -534,8 +534,12 @@ func (s *Server) aiActionRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Неизвестный вид действия"})
 		return
 	}
+	s.executeAIDraft(w, r, kind, req.Entity, req.Fields, req.TPRows)
+}
+
+func (s *Server) executeAIDraft(w http.ResponseWriter, r *http.Request, kind metadata.Kind, entityName string, fieldsIn map[string]any, tpIn map[string][]map[string]any) {
 	ctx := r.Context()
-	entity, action, err := s.aiNormalizeCreate(ctx, kind, req.Entity, req.Fields, req.TPRows)
+	entity, action, err := s.aiNormalizeCreate(ctx, kind, entityName, fieldsIn, tpIn)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
 		return

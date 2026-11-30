@@ -272,6 +272,8 @@ func NewFileFunctions(guard FileGuard) map[string]any {
 	m["decodefile"] = guardedFile(guard, decodeFileBuiltin)
 	m["прочитатьexcel"] = guardedFile(guard, builtinImportExcel)
 	m["importexcel"] = guardedFile(guard, builtinImportExcel)
+	m["очередьexcelocr"] = guardedFile(guard, builtinOCRExcelQueue)
+	m["ocrexcelqueue"] = guardedFile(guard, builtinOCRExcelQueue)
 
 	// Процедурные файловые builtins (глобально зарегистрированы в
 	// builtins_files.go) перекрываются здесь обёрткой с guard'ом: extraVars

@@ -1,0 +1,37 @@
+{
+  "enabled": true,
+  "endpoints": [
+    {
+      "name": "lmstudio",
+      "kind": "compatible",
+      "base_url": "http://127.0.0.1:1234/v1",
+      "api_key": "lm-studio",
+      "timeout_sec": 180
+    }
+  ],
+  "models": [
+    {
+      "name": "glm-ocr",
+      "endpoint": "lmstudio",
+      "vision": true,
+      "max_tokens": 4096
+    },
+    {
+      "name": "gemma-4-e2b-uncensored-hauhaucs-aggressive",
+      "endpoint": "lmstudio",
+      "vision": true,
+      "max_tokens": 4096
+    }
+  ],
+  "profiles": [
+    {
+      "task": "документы",
+      "models": ["glm-ocr", "gemma-4-e2b-uncensored-hauhaucs-aggressive"]
+    },
+    {
+      "task": "анализ",
+      "models": ["gemma-4-e2b-uncensored-hauhaucs-aggressive"]
+    }
+  ],
+  "default_profile": "документы"
+}
