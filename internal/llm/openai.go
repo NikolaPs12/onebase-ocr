@@ -88,7 +88,8 @@ func completeOpenAI(ctx context.Context, hc *http.Client, rm ResolvedModel, req 
 
 	var out struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -100,13 +101,16 @@ func completeOpenAI(ctx context.Context, hc *http.Client, rm ResolvedModel, req 
 	if err := json.Unmarshal(data, &out); err != nil {
 		return ChatResponse{}, fmt.Errorf("openai: разбор ответа: %w", err)
 	}
-	var text string
+	var text, finishReason string
 	if len(out.Choices) > 0 {
 		text = out.Choices[0].Message.Content
+		finishReason = out.Choices[0].FinishReason
 	}
 	return ChatResponse{
 		Text:         text,
 		Model:        rm.Model.Name,
+		FinishReason: finishReason,
+		Truncated:    strings.EqualFold(strings.TrimSpace(finishReason), "length"),
 		InputTokens:  out.Usage.PromptTokens,
 		OutputTokens: out.Usage.CompletionTokens,
 	}, nil

@@ -81,7 +81,8 @@ func completeAnthropic(ctx context.Context, hc *http.Client, rm ResolvedModel, r
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
-		Usage struct {
+		StopReason string `json:"stop_reason"`
+		Usage      struct {
 			InputTokens  int `json:"input_tokens"`
 			OutputTokens int `json:"output_tokens"`
 		} `json:"usage"`
@@ -98,6 +99,8 @@ func completeAnthropic(ctx context.Context, hc *http.Client, rm ResolvedModel, r
 	return ChatResponse{
 		Text:         sb.String(),
 		Model:        rm.Model.Name,
+		FinishReason: out.StopReason,
+		Truncated:    strings.EqualFold(strings.TrimSpace(out.StopReason), "max_tokens"),
 		InputTokens:  out.Usage.InputTokens,
 		OutputTokens: out.Usage.OutputTokens,
 	}, nil

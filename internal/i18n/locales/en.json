@@ -1659,5 +1659,7 @@
   "Вид документа по умолчанию:": "Default document type:",
   "Автоматически создавать черновик в базе после распознавания": "Automatically create draft document in database after recognition",
   "Открыть в полном размере": "Open full size",
-  "Нет изображения": "No image"
+  "Нет изображения": "No image",
+  "Используются настроенные администратором параметры модели и подключения.": "Uses model and connection settings configured by the administrator.",
+  "Штатный ИИ-разбор (по настройкам базы)": "Built-in AI parsing (via database settings)"
 }

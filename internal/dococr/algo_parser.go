@@ -47,45 +47,117 @@ func ParseDocumentText(filename, rawText string) *Document {
 // ── 1. Извлечение таблиц (HTML / Markdown / TSV / CSV) и чистого текста ────
 
 var (
-	reHTMLTable  = regexp.MustCompile(`(?is)<table\b[^>]*>(.*?)</table>`)
-	reHTMLRow    = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
-	reHTMLCell   = regexp.MustCompile(`(?is)<t[hd]\b([^>]*)>(.*?)</t[hd]>`)
-	reColspan    = regexp.MustCompile(`(?i)colspan\s*=\s*["']?(\d+)`)
-	reRowspan    = regexp.MustCompile(`(?i)rowspan\s*=\s*["']?(\d+)`)
-	reHTMLBr     = regexp.MustCompile(`(?is)<br\s*/?>|</p>|</div>`)
-	reHTMLTag    = regexp.MustCompile(`(?is)<[^>]+>`)
-	reMultiSpace = regexp.MustCompile(`[ \t\f\v]+`)
-	reMDSepRow   = regexp.MustCompile(`^\s*\|?[\s:\-|\+]+$`)
+	reHTMLTableOpen  = regexp.MustCompile(`(?is)<table\b[^>]*>`)
+	reHTMLTableClose = regexp.MustCompile(`(?is)</table>`)
+	reHTMLRow        = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
+	reHTMLRowOpen    = regexp.MustCompile(`(?is)<tr\b[^>]*>`)
+	reHTMLCell       = regexp.MustCompile(`(?is)<t[hd]\b([^>]*)>(.*?)</t[hd]>`)
+	reColspan        = regexp.MustCompile(`(?i)colspan\s*=\s*["']?(\d+)`)
+	reRowspan        = regexp.MustCompile(`(?i)rowspan\s*=\s*["']?(\d+)`)
+	reHTMLBr         = regexp.MustCompile(`(?is)<br\s*/?>|</p>|</div>`)
+	reHTMLTag        = regexp.MustCompile(`(?is)<[^>]+>`)
+	reMultiSpace     = regexp.MustCompile(`[ \t\f\v]+`)
+	reMDSepRow       = regexp.MustCompile(`^\s*\|?[\s:\-|\+]+$`)
 )
+
+type htmlChunk struct {
+	text    string
+	isTable bool
+}
+
+// splitHTMLTableChunks разбивает текст на фрагменты вне <table> и сами таблицы <table>...</table>,
+// корректно обрабатывая как закрытые таблицы, так и смешанные незакрытые теги <table> на оборванном хвосте.
+func splitHTMLTableChunks(src string) []htmlChunk {
+	var chunks []htmlChunk
+	pos := 0
+	for pos < len(src) {
+		openLoc := reHTMLTableOpen.FindStringIndex(src[pos:])
+		if openLoc == nil {
+			if rest := src[pos:]; rest != "" {
+				chunks = append(chunks, htmlChunk{text: rest, isTable: false})
+			}
+			break
+		}
+		absOpenStart := pos + openLoc[0]
+		absOpenEnd := pos + openLoc[1]
+		if absOpenStart > pos {
+			chunks = append(chunks, htmlChunk{text: src[pos:absOpenStart], isTable: false})
+		}
+
+		// Ищем ближайший </table>, но не перешагиваем в следующий <table...>.
+		tail := src[absOpenEnd:]
+		closeLoc := reHTMLTableClose.FindStringIndex(tail)
+		nextOpenLoc := reHTMLTableOpen.FindStringIndex(tail)
+
+		switch {
+		case closeLoc != nil && (nextOpenLoc == nil || closeLoc[0] < nextOpenLoc[0]):
+			inner := tail[:closeLoc[0]]
+			chunks = append(chunks, htmlChunk{text: inner, isTable: true})
+			pos = absOpenEnd + closeLoc[1]
+		case nextOpenLoc != nil:
+			inner := tail[:nextOpenLoc[0]]
+			chunks = append(chunks, htmlChunk{text: inner, isTable: true})
+			pos = absOpenEnd + nextOpenLoc[0]
+		default:
+			chunks = append(chunks, htmlChunk{text: tail, isTable: true})
+			pos = len(src)
+		}
+	}
+	return chunks
+}
 
 func parseStructuredContent(raw string) (tables [][][]string, plainLines []string) {
 	src := strings.ReplaceAll(raw, "\r\n", "\n")
 	src = strings.ReplaceAll(src, "\r", "\n")
 
-	// 1) HTML-таблицы (glm-ocr часто выводит таблицы в HTML <table>...</table>,
-	// а на длинных документах закрывающий </table> может отсутствовать).
-	if reHTMLTable.MatchString(src) {
-		matches := reHTMLTable.FindAllStringSubmatch(src, -1)
-		for _, m := range matches {
-			tbl := parseHTMLTable(m[1])
-			if len(tbl) > 0 {
-				tables = append(tables, tbl)
-			}
-		}
-		plainHTML := reHTMLTable.ReplaceAllStringFunc(src, func(tblHTML string) string {
-			tbl := parseHTMLTable(tblHTML)
-			var sb strings.Builder
-			sb.WriteByte('\n')
-			for _, row := range tbl {
-				sb.WriteString(strings.Join(row, "\t"))
-				sb.WriteByte('\n')
-			}
-			return sb.String()
-		})
-		plainHTML = stripHTMLToText(plainHTML)
-		for _, line := range strings.Split(plainHTML, "\n") {
+	var fromHTMLTable []bool
+	appendPlain := func(text string, fromTbl bool) {
+		for _, line := range strings.Split(text, "\n") {
 			if t := strings.TrimSpace(line); t != "" {
 				plainLines = append(plainLines, t)
+				fromHTMLTable = append(fromHTMLTable, fromTbl)
+			}
+		}
+	}
+
+	// 1) HTML-таблицы (поддержка нескольких <table>, смешанных закрытых и незакрытых <table>, а также одиночных <tr>).
+	if reHTMLTableOpen.MatchString(src) {
+		chunks := splitHTMLTableChunks(src)
+		for _, ch := range chunks {
+			if ch.isTable {
+				tbl := parseHTMLTable(ch.text)
+				if len(tbl) > 0 {
+					tables = append(tables, tbl)
+				}
+				var sb strings.Builder
+				for _, row := range tbl {
+					sb.WriteString(strings.Join(row, "\t"))
+					sb.WriteByte('\n')
+				}
+				appendPlain(sb.String(), true)
+				continue
+			}
+
+			// Вне <table> всё ещё могут встретиться свободные <tr>...</tr>.
+			if reHTMLRow.MatchString(ch.text) {
+				tbl := parseHTMLTable(ch.text)
+				if len(tbl) > 0 {
+					tables = append(tables, tbl)
+				}
+				plainHTML := reHTMLRow.ReplaceAllStringFunc(ch.text, func(rowHTML string) string {
+					sub := parseHTMLTable(rowHTML)
+					if len(sub) == 0 {
+						return "\n"
+					}
+					return "\n" + strings.Join(sub[0], "\t") + "\n"
+				})
+				appendPlain(stripHTMLToText(plainHTML), true)
+			} else {
+				cleaned := ch.text
+				if strings.Contains(cleaned, "<") && strings.Contains(cleaned, ">") {
+					cleaned = stripHTMLToText(cleaned)
+				}
+				appendPlain(cleaned, false)
 			}
 		}
 	} else if reHTMLRow.MatchString(src) {
@@ -100,40 +172,49 @@ func parseStructuredContent(raw string) (tables [][][]string, plainLines []strin
 			}
 			return "\n" + strings.Join(sub[0], "\t") + "\n"
 		})
-		plainHTML = stripHTMLToText(plainHTML)
-		for _, line := range strings.Split(plainHTML, "\n") {
-			if t := strings.TrimSpace(line); t != "" {
-				plainLines = append(plainLines, t)
-			}
-		}
+		appendPlain(stripHTMLToText(plainHTML), true)
 	} else {
 		cleaned := src
 		if strings.Contains(cleaned, "<") && strings.Contains(cleaned, ">") {
 			cleaned = stripHTMLToText(cleaned)
 		}
-		for _, line := range strings.Split(cleaned, "\n") {
-			if t := strings.TrimSpace(line); t != "" {
-				plainLines = append(plainLines, t)
-			}
+		appendPlain(cleaned, false)
+	}
+
+	usedLine := make([]bool, len(plainLines))
+	for i, fromTbl := range fromHTMLTable {
+		if fromTbl {
+			usedLine[i] = true
 		}
 	}
 
-	// 2) Markdown-таблицы (| a | b | c |).
+	// 2) Markdown-таблицы (| a | b | c |) — только по строкам вне HTML-таблиц.
 	var mdCur [][]string
+	var mdLineIdxs []int
 	flushMD := func() {
 		if len(mdCur) >= 2 {
 			tables = append(tables, mdCur)
+			for _, idx := range mdLineIdxs {
+				usedLine[idx] = true
+			}
 		}
 		mdCur = nil
+		mdLineIdxs = nil
 	}
-	for _, line := range plainLines {
+	for i, line := range plainLines {
+		if usedLine[i] {
+			flushMD()
+			continue
+		}
 		if strings.Count(line, "|") >= 2 {
 			if reMDSepRow.MatchString(line) {
+				mdLineIdxs = append(mdLineIdxs, i)
 				continue
 			}
 			cells := splitMarkdownRow(line)
 			if len(cells) >= 2 {
 				mdCur = append(mdCur, cells)
+				mdLineIdxs = append(mdLineIdxs, i)
 				continue
 			}
 		}
@@ -144,20 +225,30 @@ func parseStructuredContent(raw string) (tables [][][]string, plainLines []strin
 	// 3) Таблицы с табуляцией (\t) или точкой с запятой (CSV `;`).
 	for _, sep := range []string{"\t", ";"} {
 		var cur [][]string
+		var curIdxs []int
 		flush := func() {
 			if len(cur) >= 2 {
 				tables = append(tables, cur)
+				for _, idx := range curIdxs {
+					usedLine[idx] = true
+				}
 			}
 			cur = nil
+			curIdxs = nil
 		}
-		for _, line := range plainLines {
+		for i, line := range plainLines {
+			if usedLine[i] {
+				flush()
+				continue
+			}
 			if strings.Count(line, sep) >= 2 {
 				rawCells := strings.Split(line, sep)
 				cells := make([]string, len(rawCells))
-				for i, c := range rawCells {
-					cells[i] = strings.TrimSpace(strings.Trim(c, `"`))
+				for ci, c := range rawCells {
+					cells[ci] = strings.TrimSpace(strings.Trim(c, `"`))
 				}
 				cur = append(cur, cells)
+				curIdxs = append(curIdxs, i)
 			} else {
 				flush()
 			}
@@ -168,9 +259,38 @@ func parseStructuredContent(raw string) (tables [][][]string, plainLines []strin
 	return tables, plainLines
 }
 
+func extractHTMLRowBodies(inner string) []string {
+	var bodies []string
+	pos := 0
+	for pos < len(inner) {
+		openLoc := reHTMLRowOpen.FindStringIndex(inner[pos:])
+		if openLoc == nil {
+			break
+		}
+		absEnd := pos + openLoc[1]
+		tail := inner[absEnd:]
+		closeIdx := strings.Index(strings.ToLower(tail), "</tr>")
+		nextOpen := reHTMLRowOpen.FindStringIndex(tail)
+		switch {
+		case closeIdx >= 0 && (nextOpen == nil || closeIdx < nextOpen[0]):
+			bodies = append(bodies, tail[:closeIdx])
+			pos = absEnd + closeIdx + len("</tr>")
+		case nextOpen != nil:
+			bodies = append(bodies, tail[:nextOpen[0]])
+			pos = absEnd + nextOpen[0]
+		default:
+			if strings.TrimSpace(tail) != "" {
+				bodies = append(bodies, tail)
+			}
+			pos = len(inner)
+		}
+	}
+	return bodies
+}
+
 func parseHTMLTable(inner string) [][]string {
-	rawRows := reHTMLRow.FindAllStringSubmatch(inner, -1)
-	if len(rawRows) == 0 {
+	rawRowBodies := extractHTMLRowBodies(inner)
+	if len(rawRowBodies) == 0 {
 		return nil
 	}
 
@@ -182,7 +302,7 @@ func parseHTMLTable(inner string) [][]string {
 	activeRowspans := make(map[int]spanCell)
 	var rows [][]string
 
-	for _, rm := range rawRows {
+	for _, rowBody := range rawRowBodies {
 		var row []string
 		col := 0
 
@@ -203,7 +323,7 @@ func parseHTMLTable(inner string) [][]string {
 			}
 		}
 
-		for _, cm := range reHTMLCell.FindAllStringSubmatch(rm[1], -1) {
+		for _, cm := range reHTMLCell.FindAllStringSubmatch(rowBody, -1) {
 			fillCarried()
 			attrs, body := cm[1], cm[2]
 			val := cleanCellText(stripHTMLToText(body))
@@ -872,19 +992,42 @@ func (c colMap) score() int {
 }
 
 func extractAlgoItems(tables [][][]string, plainLines []string) ([]LineItem, Totals) {
-	var bestItems []LineItem
-	var bestTotals Totals
+	var allItems []LineItem
+	var totals Totals
+	hasGrandTotal := false
+
+	activeMap := newColMap()
+	hasActiveMap := false
 
 	for _, tbl := range tables {
-		items, totals := parseItemsFromTable(tbl)
-		if len(items) > len(bestItems) {
-			bestItems = items
-			bestTotals = totals
+		items, tblTotals, tblIsGrand, usedMap, ownHeader := parseItemsFromTableWithInherited(tbl, activeMap, hasActiveMap, len(allItems))
+		if ownHeader {
+			activeMap = usedMap
+			hasActiveMap = true
+		}
+		if len(items) > 0 {
+			allItems = append(allItems, items...)
+		}
+		if !tblTotals.TotalWithVAT.IsZero() || !tblTotals.AmountWithoutVAT.IsZero() || !tblTotals.VATAmount.IsZero() {
+			if tblIsGrand || !hasGrandTotal {
+				if tblIsGrand {
+					hasGrandTotal = true
+				}
+				if !tblTotals.AmountWithoutVAT.IsZero() {
+					totals.AmountWithoutVAT = tblTotals.AmountWithoutVAT
+				}
+				if !tblTotals.VATAmount.IsZero() {
+					totals.VATAmount = tblTotals.VATAmount
+				}
+				if !tblTotals.TotalWithVAT.IsZero() {
+					totals.TotalWithVAT = tblTotals.TotalWithVAT
+				}
+			}
 		}
 	}
 
-	if len(bestItems) > 0 {
-		return bestItems, bestTotals
+	if len(allItems) > 0 {
+		return allItems, totals
 	}
 
 	// Фолбэк для плоского текста без HTML/Markdown/TSV разделителей.
@@ -892,8 +1035,53 @@ func extractAlgoItems(tables [][][]string, plainLines []string) ([]LineItem, Tot
 }
 
 func parseItemsFromTable(tbl [][]string) ([]LineItem, Totals) {
-	if len(tbl) < 2 {
-		return nil, Totals{}
+	items, totals, _, _, _ := parseItemsFromTableWithInherited(tbl, newColMap(), false, 0)
+	return items, totals
+}
+
+func looksLikeContinuationTable(tbl [][]string, cm colMap) bool {
+	if cm.name < 0 || cm.score() < 3 || len(tbl) == 0 {
+		return false
+	}
+	goodRows := 0
+	for _, row := range tbl {
+		if isColumnNumberRow(row) {
+			continue
+		}
+		joinedLow := strings.ToLower(strings.Join(row, " "))
+		if isSummaryRowText(joinedLow) {
+			continue
+		}
+		name := cellAt(row, cm.name)
+		if len([]rune(name)) < 2 {
+			continue
+		}
+		numMatches := 0
+		if !cellDecimal(row, cm.quantity).IsZero() {
+			numMatches++
+		}
+		if !cellDecimal(row, cm.price).IsZero() {
+			numMatches++
+		}
+		if !cellDecimal(row, cm.noVAT).IsZero() {
+			numMatches++
+		}
+		if !cellDecimal(row, cm.withVAT).IsZero() {
+			numMatches++
+		}
+		if !cellDecimal(row, cm.genericSum).IsZero() {
+			numMatches++
+		}
+		if numMatches >= 2 || (numMatches >= 1 && digitsOnly(cellAt(row, cm.lineNo)) != "") {
+			goodRows++
+		}
+	}
+	return goodRows > 0
+}
+
+func parseItemsFromTableWithInherited(tbl [][]string, inherited colMap, hasInherited bool, baseLineNo int) (items []LineItem, totals Totals, isGrandTotal bool, usedMap colMap, ownHeader bool) {
+	if len(tbl) == 0 {
+		return nil, Totals{}, false, newColMap(), false
 	}
 
 	headerRowIdx := -1
@@ -901,52 +1089,65 @@ func parseItemsFromTable(tbl [][]string) ([]LineItem, Totals) {
 
 	// Сканируем всю таблицу: glm-ocr часто помещает весь бланк УПД/ТОРГ-12
 	// в одну общую HTML-таблицу, где шапка товарной части начинается с 10–25 строки.
-	maxScan := len(tbl) - 1
-	for r := 0; r < maxScan; r++ {
-		cm := mapHeaderRow(tbl[r])
-		// Проверяем двух- и трёхстрочную шапку (r + r+1 [+ r+2]), характерную для УПД и ТОРГ-12.
-		if r+1 < len(tbl) && !looksLikeDataRow(tbl[r+1]) {
-			merged2 := mergeHeaderRows(tbl[r], tbl[r+1])
-			cm2 := mapHeaderRow(merged2)
-			if cm2.score() >= cm.score() && cm2.score() > 0 {
-				cm = cm2
-				endIdx := r + 1
-				if r+2 < len(tbl) && !looksLikeDataRow(tbl[r+2]) && !isColumnNumberRow(tbl[r+2]) {
-					merged3 := mergeHeaderRows(merged2, tbl[r+2])
-					cm3 := mapHeaderRow(merged3)
-					if cm3.score() >= cm.score() && cm3.score() > 0 {
-						cm = cm3
-						endIdx = r + 2
+	if len(tbl) >= 2 {
+		maxScan := len(tbl) - 1
+		for r := 0; r < maxScan; r++ {
+			cm := mapHeaderRow(tbl[r])
+			// Проверяем двух- и трёхстрочную шапку (r + r+1 [+ r+2]), характерную для УПД и ТОРГ-12.
+			if r+1 < len(tbl) && !looksLikeDataRow(tbl[r+1]) {
+				merged2 := mergeHeaderRows(tbl[r], tbl[r+1])
+				cm2 := mapHeaderRow(merged2)
+				if cm2.score() >= cm.score() && cm2.score() > 0 {
+					cm = cm2
+					endIdx := r + 1
+					if r+2 < len(tbl) && !looksLikeDataRow(tbl[r+2]) && !isColumnNumberRow(tbl[r+2]) {
+						merged3 := mergeHeaderRows(merged2, tbl[r+2])
+						cm3 := mapHeaderRow(merged3)
+						if cm3.score() >= cm.score() && cm3.score() > 0 {
+							cm = cm3
+							endIdx = r + 2
+						}
 					}
+					if cm.score() > bestMap.score() {
+						bestMap = cm
+						headerRowIdx = endIdx
+					}
+					continue
 				}
-				if cm.score() > bestMap.score() {
-					bestMap = cm
-					headerRowIdx = endIdx
-				}
-				continue
+			}
+			if cm.score() > bestMap.score() {
+				bestMap = cm
+				headerRowIdx = r
 			}
 		}
-		if cm.score() > bestMap.score() {
-			bestMap = cm
-			headerRowIdx = r
-		}
 	}
 
-	if headerRowIdx < 0 || bestMap.score() < 3 || bestMap.name < 0 {
-		return nil, Totals{}
+	startRow := headerRowIdx + 1
+	if headerRowIdx >= 0 && bestMap.score() >= 3 && bestMap.name >= 0 {
+		ownHeader = true
+		usedMap = bestMap
+	} else if hasInherited && looksLikeContinuationTable(tbl, inherited) {
+		bestMap = inherited
+		usedMap = inherited
+		startRow = 0
+	} else {
+		return nil, Totals{}, false, newColMap(), false
 	}
 
-	var items []LineItem
-	var totals Totals
-
-	for r := headerRowIdx + 1; r < len(tbl); r++ {
+	for r := startRow; r < len(tbl); r++ {
 		row := tbl[r]
 		if isColumnNumberRow(row) {
 			continue
 		}
 		joinedLow := strings.ToLower(strings.Join(row, " "))
 		if isSummaryRowText(joinedLow) {
-			extractTotalsFromRow(row, bestMap, &totals)
+			rowGrand := !strings.Contains(joinedLow, "по странице") && !strings.Contains(joinedLow, "на странице")
+			if rowGrand {
+				isGrandTotal = true
+			}
+			if rowGrand || !isGrandTotal {
+				extractTotalsFromRow(row, bestMap, &totals, rowGrand)
+			}
 			continue
 		}
 
@@ -1037,7 +1238,7 @@ func parseItemsFromTable(tbl [][]string) ([]LineItem, Totals) {
 			noVAT = withVAT.Sub(vatAmt)
 		}
 
-		lineNo := len(items) + 1
+		lineNo := baseLineNo + len(items) + 1
 		if rawNo := digitsOnly(cellAt(row, bestMap.lineNo)); rawNo != "" {
 			if n, err := strconv.Atoi(rawNo); err == nil && n > 0 && n < 10000 {
 				lineNo = n
@@ -1059,7 +1260,7 @@ func parseItemsFromTable(tbl [][]string) ([]LineItem, Totals) {
 		})
 	}
 
-	return items, totals
+	return items, totals, isGrandTotal, usedMap, ownHeader
 }
 
 func mergeHeaderRows(r1, r2 []string) []string {
@@ -1161,15 +1362,15 @@ func isSummaryRowText(low string) bool {
 	return false
 }
 
-func extractTotalsFromRow(row []string, cm colMap, totals *Totals) {
+func extractTotalsFromRow(row []string, cm colMap, totals *Totals, overwrite bool) {
 	low := strings.ToLower(strings.Join(row, " "))
-	if v := cellDecimal(row, cm.noVAT); !v.IsZero() && totals.AmountWithoutVAT.IsZero() {
+	if v := cellDecimal(row, cm.noVAT); !v.IsZero() && (overwrite || totals.AmountWithoutVAT.IsZero()) {
 		totals.AmountWithoutVAT = v
 	}
-	if v := cellDecimal(row, cm.vatAmt); !v.IsZero() && totals.VATAmount.IsZero() {
+	if v := cellDecimal(row, cm.vatAmt); !v.IsZero() && (overwrite || totals.VATAmount.IsZero()) {
 		totals.VATAmount = v
 	}
-	if v := cellDecimal(row, cm.withVAT); !v.IsZero() && totals.TotalWithVAT.IsZero() {
+	if v := cellDecimal(row, cm.withVAT); !v.IsZero() && (overwrite || totals.TotalWithVAT.IsZero()) {
 		totals.TotalWithVAT = v
 	}
 	// Если итог написан в отдельной строке «В том числе НДС: 200.00» или «Всего к оплате: 1200.00».
@@ -1179,15 +1380,15 @@ func extractTotalsFromRow(row []string, cm colMap, totals *Totals) {
 	}
 	switch {
 	case strings.Contains(low, "в том числе ндс") || strings.Contains(low, "в т.ч. ндс") || strings.Contains(low, "сумма ндс"):
-		if totals.VATAmount.IsZero() {
+		if overwrite || totals.VATAmount.IsZero() {
 			totals.VATAmount = lastNum
 		}
 	case strings.Contains(low, "без ндс"):
-		if totals.AmountWithoutVAT.IsZero() {
+		if overwrite || totals.AmountWithoutVAT.IsZero() {
 			totals.AmountWithoutVAT = lastNum
 		}
 	case strings.Contains(low, "всего к оплате") || strings.Contains(low, "к оплате") || strings.Contains(low, "с ндс") || strings.Contains(low, "итого"):
-		if totals.TotalWithVAT.IsZero() {
+		if overwrite || totals.TotalWithVAT.IsZero() {
 			totals.TotalWithVAT = lastNum
 		}
 	}
@@ -1203,11 +1404,11 @@ func lastDecimalInRow(row []string) decimal.Decimal {
 }
 
 var (
-	rePlainItemQtyUnit = regexp.MustCompile(`^\s*(\d{1,3})[\.\)\s]+(.+?)\s+(\d+(?:[.,]\d+)?)\s+(шт\.?|усл\.?|кг|г|л|м|уп\.?|компл\.?|час|ед\.?|упак\.?)\s+(\d[\d\s'’]*[.,]\d{2})\s+(\d[\d\s'’]*[.,]\d{2})\s*$`)
-	rePlainItemUnitQty = regexp.MustCompile(`^\s*(\d{1,3})[\.\)\s]+(.+?)\s+(шт\.?|усл\.?|кг|г|л|м|уп\.?|компл\.?|час|ед\.?|упак\.?)\s+(\d+(?:[.,]\d+)?)\s+(\d[\d\s'’]*[.,]\d{2})\s+(\d[\d\s'’]*[.,]\d{2})\s*$`)
-	reTORG12Amounts    = regexp.MustCompile(`(?i)\s+(\d[\d\s'’]*[.,]\d{2})\s+(\d{1,2}%|без\s+ндс)\s+(\d[\d\s'’]*[.,]\d{2})\s+(\d[\d\s'’]*[.,]\d{2})\s*$`)
+	rePlainItemQtyUnit = regexp.MustCompile(`^\s*(\d{1,4})[\.\)\s]+(.+?)\s+(\d+(?:[.,]\d+)?)\s+(шт\.?|усл\.?|кг|г|л|м|уп\.?|компл\.?|час|ед\.?|упак\.?)\s+(\d[\d\s'’]*[.,]\d{2})\s+(\d[\d\s'’]*[.,]\d{2})\s*$`)
+	rePlainItemUnitQty = regexp.MustCompile(`^\s*(\d{1,4})[\.\)\s]+(.+?)\s+(шт\.?|усл\.?|кг|г|л|м|уп\.?|компл\.?|час|ед\.?|упак\.?)\s+(\d+(?:[.,]\d+)?)\s+(\d[\d\s'’]*[.,]\d{2})\s+(\d[\d\s'’]*[.,]\d{2})\s*$`)
+	reTORG12Amounts    = regexp.MustCompile(`(?i)\s+(\d[\d\s'’]*[.,]\d{2})\s+(\d{1,2}(?:/\d{2,3})?%|без\s+(?:налога\s*\(?\s*)?ндс\)?)\s+(\d[\d\s'’]*[.,]\d{2}|[-—–]|0(?:[.,]0+)?)\s+(\d[\d\s'’]*[.,]\d{2})(?:\s|$)`)
 	reTORG12UnitCode   = regexp.MustCompile(`(?i)(?:\s+([A-Za-zА-Яа-я0-9\-/]{1,16}))?\s+(шт\.?|пачка|уп\.?|упак\.?|коробка|компл\.?|кг|г|л|м|т|набор|рулон|лист)\s+(\d{3})\b`)
-	reLineStartNum     = regexp.MustCompile(`^\s*(\d{1,3})(?:\s+(.*))?$`)
+	reLineStartNum     = regexp.MustCompile(`^\s*(\d{1,4})(?:\s+(.*))?$`)
 )
 
 func parseItemsFromPlainLines(lines []string) []LineItem {
@@ -1243,6 +1444,8 @@ func parseItemsFromPlainLines(lines []string) []LineItem {
 
 func parseTORG12PlainLines(lines []string) []LineItem {
 	inTable := false
+	skipRepeatedHeader := false
+	lastLineNum := 0
 	var joined []string
 	var cur strings.Builder
 	flush := func() {
@@ -1260,28 +1463,47 @@ func parseTORG12PlainLines(lines []string) []LineItem {
 		low := strings.ToLower(t)
 		if !inTable {
 			if strings.Contains(low, "1 2 3 4 5") || strings.Contains(low, "код по оке") ||
-				strings.Contains(low, "сумма без учета ндс") || strings.Contains(low, "цена, руб") {
+				strings.Contains(low, "сумма без учета ндс") || strings.Contains(low, "цена, руб") ||
+				strings.Contains(low, "стоимость товаров") || strings.Contains(low, "1а 2 2а") {
 				inTable = true
 			}
 			continue
 		}
-		if cur.Len() == 0 && strings.HasPrefix(low, "1 2 3") {
+		if strings.Contains(low, "1 2 3 4 5") || strings.HasPrefix(low, "1 2 3") || strings.HasPrefix(low, "1а 2 ") {
+			flush()
+			skipRepeatedHeader = false
+			continue
+		}
+		if strings.Contains(low, "по странице") && (strings.HasPrefix(low, "итого") || strings.HasPrefix(low, "всего")) {
+			flush()
+			skipRepeatedHeader = true
 			continue
 		}
 		if strings.HasPrefix(low, "итого") || strings.HasPrefix(low, "всего по накладной") || strings.Contains(low, "товарная накладная имеет приложение") {
 			flush()
 			break
 		}
+		if strings.Contains(low, "код по оке") || (strings.Contains(low, "наименование") && strings.Contains(low, "цена")) {
+			flush()
+			skipRepeatedHeader = true
+			continue
+		}
 		if m := reLineStartNum.FindStringSubmatch(t); len(m) == 3 {
-			// Новая позиция начинается с порядкового номера 1..999 (исключая продолжение вроде «100 г»).
-			if n, err := strconv.Atoi(m[1]); err == nil && n >= 1 && n <= 200 {
+			// Новая позиция начинается с порядкового номера (исключая продолжение вроде «100 г» и годы вроде «2026» не по порядку).
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= 1 && n <= 9999 {
 				rest := strings.TrimSpace(m[2])
-				if rest == "" || !strings.HasPrefix(rest, "%") {
+				isYearLike := n >= 1900 && n <= 2100 && lastLineNum > 0 && n != lastLineNum+1
+				if !isYearLike && (rest == "" || !strings.HasPrefix(rest, "%")) {
 					flush()
+					skipRepeatedHeader = false
+					lastLineNum = n
 					cur.WriteString(t)
 					continue
 				}
 			}
+		}
+		if skipRepeatedHeader {
+			continue
 		}
 		if cur.Len() > 0 {
 			cur.WriteByte(' ')

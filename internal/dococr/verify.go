@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -181,8 +182,10 @@ func (r *Recognizer) VerifyDocument(ctx context.Context, doc *Document, filename
 	}
 
 	resp, err := r.client.Run(ctx, task, req)
+	doc.Quality.InputTokens += resp.InputTokens
+	doc.Quality.OutputTokens += resp.OutputTokens
 	if err != nil {
-		markVerifyAttempt(doc, false, "ошибка перепроверки: "+err.Error())
+		markVerifyAttempt(doc, false, "ошибка перепроверки: "+safeVerifyError(err))
 		return doc, nil
 	}
 
@@ -193,6 +196,10 @@ func (r *Recognizer) VerifyDocument(ctx context.Context, doc *Document, filename
 	}
 
 	cand.Quality = doc.Quality
+	if doc.Quality.Verify != nil {
+		vCopy := *doc.Quality.Verify
+		cand.Quality.Verify = &vCopy
+	}
 	if sourceText != "" {
 		VerifyAgainstText(cand, sourceText)
 	} else {
@@ -305,4 +312,12 @@ func amountInText(sourceText string, d decimal.Decimal) bool {
 	intDigits := digitsOnly(d.Truncate(0).String())
 	return strings.Contains(digitsSource, fixedDigits) ||
 		(intDigits != "" && strings.Contains(digitsSource, intDigits))
+}
+
+func safeVerifyError(err error) string {
+	var apiErr *llm.APIError
+	if errors.As(err, &apiErr) {
+		return fmt.Sprintf("сервис %s вернул HTTP %d", apiErr.Provider, apiErr.StatusCode)
+	}
+	return llm.SafeErr(err)
 }

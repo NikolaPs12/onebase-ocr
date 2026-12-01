@@ -27,17 +27,19 @@ func Validate(doc *Document) {
 	}
 
 	// Сбрасываем старые расчётные предупреждения перед повторной проверкой,
-	// сохраняя только предупреждения, пришедшие от модели (если были).
-	var modelWarnings []Warning
+	// сохраняя предупреждения от модели и системные предупреждения этапа OCR/парсинга.
+	var preservedWarnings []Warning
 	for _, w := range doc.Warnings {
-		if strings.HasPrefix(w.Code, "MODEL_") || w.Code == "" {
+		if strings.HasPrefix(w.Code, "MODEL_") || w.Code == "" ||
+			w.Code == "PDF_PAGES_TRUNCATED" || w.Code == "LLM_OUTPUT_TRUNCATED" ||
+			strings.HasPrefix(w.Code, "PARSE_") {
 			if w.Code == "" {
 				w.Code = "MODEL_NOTE"
 			}
-			modelWarnings = append(modelWarnings, w)
+			preservedWarnings = append(preservedWarnings, w)
 		}
 	}
-	doc.Warnings = modelWarnings
+	doc.Warnings = preservedWarnings
 
 	addWarn := func(sev WarningSeverity, code, field string, row int, msg string) {
 		w := Warning{
@@ -62,8 +64,10 @@ func Validate(doc *Document) {
 	}
 	if doc.Header.Date == "" {
 		addWarn(SeverityWarn, "MISSING_DATE", "header.date", 0, "Не распознана дата документа")
-	} else if _, err := time.Parse("2006-01-02", doc.Header.Date); err != nil {
+	} else if dt, err := time.Parse("2006-01-02", doc.Header.Date); err != nil {
 		addWarn(SeverityError, "INVALID_DATE", "header.date", 0, fmt.Sprintf("Некорректный формат даты %q (ожидается YYYY-MM-DD)", doc.Header.Date))
+	} else if dt.Year() < 1995 || dt.Year() > 2100 {
+		addWarn(SeverityError, "INVALID_DATE", "header.date", 0, fmt.Sprintf("Некорректный год даты документа %q (допустимый диапазон 1995..2100)", doc.Header.Date))
 	}
 
 	// 2. Реквизиты продавца и покупателя.
@@ -74,9 +78,14 @@ func Validate(doc *Document) {
 	validateParty("header.buyer", "покупатель", doc.Header.Buyer, addWarn)
 
 	// 3. Строки табличной части и подсчёт сумм.
+	if len(doc.Items) == 0 && (requiresLineItems(doc.Header.DocType) || doc.Header.Totals.TotalWithVAT.IsPositive()) {
+		addWarn(SeverityError, "EMPTY_ITEMS", "items", 0, "Отсутствуют строки табличной части документа")
+	}
+
 	sumNoVAT := decimal.Zero
 	sumVAT := decimal.Zero
 	sumWithVAT := decimal.Zero
+	hasExplicitVATRate := false
 
 	for i := range doc.Items {
 		it := &doc.Items[i]
@@ -151,6 +160,7 @@ func Validate(doc *Document) {
 
 		// Проверка ставки НДС.
 		if ratePct, isNoVAT, ok := parseVATRate(it.VATRate); ok {
+			hasExplicitVATRate = true
 			if isNoVAT || ratePct.IsZero() {
 				if it.VATAmount.Abs().GreaterThan(pennyTol) {
 					addWarn(
@@ -217,7 +227,7 @@ func Validate(doc *Document) {
 				)
 			}
 		}
-		if sumVAT.IsPositive() && t.VATAmount.Sub(sumVAT).Abs().GreaterThan(pennyTol) {
+		if (sumVAT.IsPositive() || hasExplicitVATRate) && t.VATAmount.Sub(sumVAT).Abs().GreaterThan(pennyTol) {
 			addWarn(
 				SeverityError,
 				"ITEMS_SUM_VAT_MISMATCH",
@@ -300,11 +310,18 @@ func ValidateINN(inn string) error {
 		return fmt.Errorf("%q — ожидается 10 или 12 цифр, получено %d", inn, len(inn))
 	}
 	digits := make([]int, len(inn))
+	allZero := true
 	for i := 0; i < len(inn); i++ {
 		if inn[i] < '0' || inn[i] > '9' {
 			return fmt.Errorf("%q — ИНН должен содержать только цифры", inn)
 		}
 		digits[i] = int(inn[i] - '0')
+		if digits[i] != 0 {
+			allZero = false
+		}
+	}
+	if allZero {
+		return fmt.Errorf("%q — ИНН не может состоять только из нулей", inn)
 	}
 
 	if len(digits) == 10 {
@@ -406,4 +423,13 @@ func parseVATRate(raw string) (rate decimal.Decimal, isNoVAT bool, ok bool) {
 		return decimal.Zero, false, false
 	}
 	return d, false, true
+}
+
+func requiresLineItems(dt DocType) bool {
+	switch dt {
+	case DocTypeUPD, DocTypeTORG12, DocTypeInvoiceVAT, DocTypeInvoice, DocTypeAct:
+		return true
+	default:
+		return false
+	}
 }

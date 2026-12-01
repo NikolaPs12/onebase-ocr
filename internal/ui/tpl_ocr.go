@@ -12,6 +12,7 @@ const tplOCR = `
       <!-- Раздел 1: Выписка текста (OCR) -->
       <div style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;background:#f8fafc">
         <div style="font-weight:700;font-size:14px;color:#0f172a;margin-bottom:8px">{{t $.Lang "1. Выписка текста (OCR)"}}</div>
+        {{if $.IsAdmin}}
         <div style="display:flex;gap:16px;margin-bottom:10px;font-size:13px">
           <label style="cursor:pointer"><input type="radio" name="ocr_mode" value="local" checked> {{t $.Lang "Локально (glm-ocr)"}}</label>
           <label style="cursor:pointer"><input type="radio" name="ocr_mode" value="api"> {{t $.Lang "Через API"}}</label>
@@ -25,15 +26,6 @@ const tplOCR = `
           <div>
             <label style="display:block;color:#475569;margin-bottom:3px">{{t $.Lang "Локальный URL (LM Studio / Ollama)"}}</label>
             <input type="text" id="ob-ocr-local-url" value="http://127.0.0.1:1234/v1" style="width:100%;padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box">
-          </div>
-          <div>
-            <label style="display:block;color:#475569;margin-bottom:4px">{{t $.Lang "Режим обработки"}}</label>
-            <div style="display:flex;gap:14px;flex-wrap:wrap">
-              <label style="cursor:pointer"><input type="radio" name="ocr_quality" value="fast"> {{t $.Lang "Быстрый"}}</label>
-              <label style="cursor:pointer"><input type="radio" name="ocr_quality" value="medium" checked> {{t $.Lang "Средний"}}</label>
-              <label style="cursor:pointer"><input type="radio" name="ocr_quality" value="slow"> {{t $.Lang "Долгий"}}</label>
-            </div>
-            <div style="font-size:12px;color:#64748b;margin-top:4px">{{t $.Lang "От выбранной скорости зависит качество обработки: чем дольше режим, тем выше точность распознавания."}}</div>
           </div>
         </div>
 
@@ -62,6 +54,18 @@ const tplOCR = `
             </div>
           </div>
         </div>
+        {{else}}
+        <div style="font-size:12.5px;color:#475569;margin-bottom:8px">{{t $.Lang "Используются настроенные администратором параметры модели и подключения."}}</div>
+        {{end}}
+        <div style="margin-top:8px;font-size:13px">
+          <label style="display:block;color:#475569;margin-bottom:4px">{{t $.Lang "Режим обработки"}}</label>
+          <div style="display:flex;gap:14px;flex-wrap:wrap">
+            <label style="cursor:pointer"><input type="radio" name="ocr_quality" value="fast"> {{t $.Lang "Быстрый"}}</label>
+            <label style="cursor:pointer"><input type="radio" name="ocr_quality" value="medium" checked> {{t $.Lang "Средний"}}</label>
+            <label style="cursor:pointer"><input type="radio" name="ocr_quality" value="slow"> {{t $.Lang "Долгий"}}</label>
+          </div>
+          <div style="font-size:12px;color:#64748b;margin-top:4px">{{t $.Lang "От выбранной скорости зависит качество обработки: чем дольше режим, тем выше точность распознавания."}}</div>
+        </div>
       </div>
 
       <!-- Раздел 2: Обработка данных (разбор в JSON и сверка) -->
@@ -69,8 +73,12 @@ const tplOCR = `
         <div style="font-weight:700;font-size:14px;color:#0f172a;margin-bottom:8px">{{t $.Lang "2. Обработка данных (разбор и сверка)"}}</div>
         <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px;font-size:13px">
           <label style="cursor:pointer"><input type="radio" name="analysis_mode" value="algo" checked> {{t $.Lang "По алгоритму (быстро, без ИИ)"}}</label>
+          {{if $.IsAdmin}}
           <label style="cursor:pointer"><input type="radio" name="analysis_mode" value="local"> {{t $.Lang "Локально (нейронка на ПК)"}}</label>
           <label style="cursor:pointer"><input type="radio" name="analysis_mode" value="api"> {{t $.Lang "Через API"}}</label>
+          {{else}}
+          <label style="cursor:pointer"><input type="radio" name="analysis_mode" value="stored"> {{t $.Lang "Штатный ИИ-разбор (по настройкам базы)"}}</label>
+          {{end}}
         </div>
 
         <div id="ob-an-algo-box" style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:#334155;background:#eef6ff;border:1px solid #bfdbfe;border-radius:6px;padding:10px">
@@ -78,6 +86,7 @@ const tplOCR = `
           <div>{{t $.Lang "Разбирает таблицы (HTML/Markdown/TSV/CSV) и реквизиты документов РФ (УПД, ТОРГ-12, счёт, акт) за миллисекунды без второй нейросети и без галлюцинаций."}}</div>
         </div>
 
+        {{if $.IsAdmin}}
         <div id="ob-an-local-box" style="display:none;flex-direction:column;gap:8px;font-size:13px">
           <div>
             <label style="display:block;color:#475569;margin-bottom:3px">{{t $.Lang "Локальная модель на ПК"}}</label>
@@ -129,6 +138,7 @@ const tplOCR = `
             </div>
           </div>
         </div>
+        {{end}}
       </div>
     </div>
 
@@ -185,6 +195,7 @@ const tplOCR = `
   var jsonBtn = document.getElementById('ob-ocr-json');
   var statusEl = document.getElementById('ob-ocr-status');
   var resultsEl = document.getElementById('ob-ocr-results');
+  var isAdmin = {{if .IsAdmin}}true{{else}}false{{end}};
   var canCreateDraft = {{if .CanCreateDraft}}true{{else}}false{{end}};
   var docEntities = [{{range $i, $e := .DocumentEntities}}{{if $i}},{{end}}"{{js $e}}"{{end}}];
   var lastBatch = null;
@@ -195,14 +206,21 @@ const tplOCR = `
   }
 
   function syncModeBoxes() {
-    var ocrMode = selectedMode('ocr_mode');
-    document.getElementById('ob-ocr-local-box').style.display = ocrMode === 'local' ? 'flex' : 'none';
-    document.getElementById('ob-ocr-api-box').style.display = ocrMode === 'api' ? 'flex' : 'none';
+    if (isAdmin) {
+      var ocrMode = selectedMode('ocr_mode');
+      var ocrLocalBox = document.getElementById('ob-ocr-local-box');
+      var ocrApiBox = document.getElementById('ob-ocr-api-box');
+      if (ocrLocalBox) ocrLocalBox.style.display = ocrMode === 'local' ? 'flex' : 'none';
+      if (ocrApiBox) ocrApiBox.style.display = ocrMode === 'api' ? 'flex' : 'none';
+    }
 
     var anMode = selectedMode('analysis_mode');
-    document.getElementById('ob-an-algo-box').style.display = anMode === 'algo' ? 'flex' : 'none';
-    document.getElementById('ob-an-local-box').style.display = anMode === 'local' ? 'flex' : 'none';
-    document.getElementById('ob-an-api-box').style.display = anMode === 'api' ? 'flex' : 'none';
+    var anAlgoBox = document.getElementById('ob-an-algo-box');
+    var anLocalBox = document.getElementById('ob-an-local-box');
+    var anApiBox = document.getElementById('ob-an-api-box');
+    if (anAlgoBox) anAlgoBox.style.display = anMode === 'algo' ? 'flex' : 'none';
+    if (anLocalBox) anLocalBox.style.display = anMode === 'local' ? 'flex' : 'none';
+    if (anApiBox) anApiBox.style.display = anMode === 'api' ? 'flex' : 'none';
 
     var manualEntityBox = document.getElementById('ob-entity-manual-box');
     if (manualEntityBox) {
@@ -389,44 +407,49 @@ const tplOCR = `
       statusEl.textContent = 'Выберите файлы для распознавания.';
       return;
     }
-    var ocrMode = selectedMode('ocr_mode');
-    var anMode = selectedMode('analysis_mode');
-    if (ocrMode === 'api' && !document.getElementById('ob-ocr-api-key').value.trim()) {
-      statusEl.textContent = 'Укажите API-ключ для раздела «1. Выписка текста (OCR)».';
-      return;
-    }
-    if (anMode === 'api' && !document.getElementById('ob-an-api-key').value.trim()) {
-      statusEl.textContent = 'Укажите API-ключ для раздела «2. Обработка данных».';
-      return;
-    }
-
     var fd = new FormData();
     for (var i = 0; i < filesInput.files.length; i++) {
       fd.append('file', filesInput.files[i]);
     }
-    fd.append('ocr_mode', ocrMode);
-    if (ocrMode === 'local') {
-      fd.append('ocr_model', document.getElementById('ob-ocr-local-model').value.trim());
-      fd.append('ocr_base_url', document.getElementById('ob-ocr-local-url').value.trim());
-      fd.append('ocr_quality', selectedMode('ocr_quality'));
+    fd.append('ocr_quality', selectedMode('ocr_quality'));
+    if (isAdmin) {
+      var ocrMode = selectedMode('ocr_mode');
+      var anMode = selectedMode('analysis_mode');
+      if (ocrMode === 'api' && !document.getElementById('ob-ocr-api-key').value.trim()) {
+        statusEl.textContent = 'Укажите API-ключ для раздела «1. Выписка текста (OCR)».';
+        return;
+      }
+      if (anMode === 'api' && !document.getElementById('ob-an-api-key').value.trim()) {
+        statusEl.textContent = 'Укажите API-ключ для раздела «2. Обработка данных».';
+        return;
+      }
+      fd.append('ocr_mode', ocrMode);
+      if (ocrMode === 'local') {
+        fd.append('ocr_model', document.getElementById('ob-ocr-local-model').value.trim());
+        fd.append('ocr_base_url', document.getElementById('ob-ocr-local-url').value.trim());
+      } else {
+        fd.append('ocr_provider', document.getElementById('ob-ocr-api-provider').value);
+        fd.append('ocr_api_key', document.getElementById('ob-ocr-api-key').value.trim());
+        fd.append('ocr_model', document.getElementById('ob-ocr-api-model').value.trim());
+        fd.append('ocr_base_url', document.getElementById('ob-ocr-api-url').value.trim());
+      }
+      fd.append('analysis_mode', anMode);
+      if (anMode === 'local') {
+        var customAn = document.getElementById('ob-an-local-custom').value.trim();
+        var selAn = document.getElementById('ob-an-local-select').value;
+        fd.append('analysis_model', customAn || selAn);
+        fd.append('analysis_base_url', document.getElementById('ob-an-local-url').value.trim());
+      } else if (anMode === 'api') {
+        fd.append('analysis_provider', document.getElementById('ob-an-api-provider').value);
+        fd.append('analysis_api_key', document.getElementById('ob-an-api-key').value.trim());
+        fd.append('analysis_model', document.getElementById('ob-an-api-model').value.trim());
+        fd.append('analysis_base_url', document.getElementById('ob-an-api-url').value.trim());
+      }
     } else {
-      fd.append('ocr_provider', document.getElementById('ob-ocr-api-provider').value);
-      fd.append('ocr_api_key', document.getElementById('ob-ocr-api-key').value.trim());
-      fd.append('ocr_model', document.getElementById('ob-ocr-api-model').value.trim());
-      fd.append('ocr_base_url', document.getElementById('ob-ocr-api-url').value.trim());
-    }
-
-    fd.append('analysis_mode', anMode);
-    if (anMode === 'local') {
-      var customAn = document.getElementById('ob-an-local-custom').value.trim();
-      var selAn = document.getElementById('ob-an-local-select').value;
-      fd.append('analysis_model', customAn || selAn);
-      fd.append('analysis_base_url', document.getElementById('ob-an-local-url').value.trim());
-    } else if (anMode === 'api') {
-      fd.append('analysis_provider', document.getElementById('ob-an-api-provider').value);
-      fd.append('analysis_api_key', document.getElementById('ob-an-api-key').value.trim());
-      fd.append('analysis_model', document.getElementById('ob-an-api-model').value.trim());
-      fd.append('analysis_base_url', document.getElementById('ob-an-api-url').value.trim());
+      var anModeNonAdmin = selectedMode('analysis_mode');
+      if (anModeNonAdmin === 'algo') {
+        fd.append('analysis_mode', 'algo');
+      }
     }
 
     if (document.getElementById('ob-ocr-two-stage').checked) fd.append('two_stage_ocr', '1');

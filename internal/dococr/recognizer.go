@@ -53,6 +53,7 @@ type Options struct {
 	OCRPrompt       string // короткий промпт для OCR-модели на 1-м этапе (по умолчанию "Text Recognition:")
 	ForceVision     bool   // принудительно отправлять PDF в Vision даже при наличии текстового слоя
 	HybridPDFVision bool   // для векторных PDF передавать и текстовый слой, и сам PDF в Vision
+	MaxPDFPages     int    // лимит страниц при растеризации PDF (0 = все страницы батчами)
 	Temperature     float64
 	MaxTokens       int
 }
@@ -72,6 +73,9 @@ type Recognizer struct {
 func NewRecognizer(client LLMClient, opts Options) *Recognizer {
 	if opts.Task == "" {
 		opts.Task = llm.TaskDocuments
+	}
+	if opts.MaxTokens <= 0 {
+		opts.MaxTokens = llm.DefaultDocMaxTokens
 	}
 	return &Recognizer{client: client, opts: opts}
 }
@@ -184,10 +188,19 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 	var parts []llm.Part
 	useVectorText := false
 	var sourceText string
+	var textPages []string
 	var visionPages [][]byte
 	visionMIME := mime
+	pdfTruncated := false
+	pdfTotalPages := 0
+	var totalInTokens, totalOutTokens int
+	var anyLLMTruncated bool
 
 	ocrQuality := normalizeOCRQuality(r.opts.OCRQuality)
+	pdfRenderWidth := defaultPDFRenderWidth
+	if ocrQuality == OCRQualitySlow {
+		pdfRenderWidth = slowPDFRenderWidth
+	}
 	switch {
 	case mime == "":
 		pages, ok, exErr := extractDocumentPages(filename, data)
@@ -201,6 +214,7 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 		mode = ModeDocumentText
 		task = textTask
 		pageCount = len(pages)
+		textPages = pages
 		sourceText = strings.Join(pages, "\n")
 		parts = []llm.Part{
 			llm.TextPart(buildTextPrompt(filename, pages)),
@@ -217,6 +231,7 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 
 		if !r.opts.ForceVision && textErr == nil && txt.HasText && hasMeaningfulText(txt.Pages) {
 			useVectorText = true
+			textPages = txt.Pages
 			sourceText = strings.Join(txt.Pages, "\n")
 			if r.opts.HybridPDFVision {
 				mode = ModePDFTextVision
@@ -241,10 +256,12 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 			// Для локальных OCR-пайплайнов (AlgoParse / TwoStageOCR) сразу растеризуем
 			// страницы PDF в PNG, так как LM Studio / Ollama не принимают raw PDF.
 			if r.opts.AlgoParse || r.opts.TwoStageOCR {
-				if rendered, rErr := renderPDFPagesToPNG(ctx, data, defaultMaxPDFRenderPages); rErr == nil && len(rendered) > 0 {
-					visionPages = rendered
+				if rend, rErr := renderPDFPagesToPNGWithWidth(ctx, data, r.opts.MaxPDFPages, pdfRenderWidth); rErr == nil && len(rend.Pages) > 0 {
+					visionPages = rend.Pages
 					visionMIME = "image/png"
-					pageCount = len(rendered)
+					pageCount = len(rend.Pages)
+					pdfTruncated = rend.Truncated
+					pdfTotalPages = rend.TotalPages
 				}
 			}
 			if len(visionPages) == 0 {
@@ -276,6 +293,31 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 		}
 	}
 
+	appendPipelineWarnings := func(doc *Document) {
+		if doc == nil {
+			return
+		}
+		if pdfTruncated {
+			doc.Warnings = append(doc.Warnings, Warning{
+				Severity: SeverityWarn,
+				Code:     "PDF_PAGES_TRUNCATED",
+				Field:    "quality.page_count",
+				Message:  fmt.Sprintf("Распознаны первые %d из %d страниц PDF (достигнут настроенный лимит страниц)", len(visionPages), pdfTotalPages),
+			})
+		}
+		if anyLLMTruncated {
+			doc.Warnings = append(doc.Warnings, Warning{
+				Severity: SeverityWarn,
+				Code:     "LLM_OUTPUT_TRUNCATED",
+				Field:    "items",
+				Message:  "Ответ языковой модели был оборван по лимиту выходных токенов — проверьте полноту последних строк документа",
+			})
+		}
+		if pdfTruncated || anyLLMTruncated {
+			doc.ValidationStatus = computeStatus(doc.Warnings)
+		}
+	}
+
 	if r.opts.AlgoParse {
 		if useVectorText {
 			doc := ParseDocumentText(filename, sourceText)
@@ -285,6 +327,7 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 			doc.Quality.Model = "algorithm"
 			doc.Quality.RawNotes = truncateRunes(sourceText, 8000)
 			VerifyAgainstText(doc, sourceText)
+			appendPipelineWarnings(doc)
 			return doc, nil
 		}
 		if r.client == nil {
@@ -299,8 +342,8 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 			ocrTemp = 0.01
 		}
 		ocrMaxTok := r.opts.MaxTokens
-		if ocrQuality == OCRQualityFast && (ocrMaxTok <= 0 || ocrMaxTok > 2048) {
-			ocrMaxTok = 2048
+		if ocrQuality == OCRQualityFast && (ocrMaxTok <= 0 || ocrMaxTok > 4096) {
+			ocrMaxTok = 4096
 		}
 
 		var pageTexts []string
@@ -319,9 +362,14 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 				MaxTokens:   ocrMaxTok,
 				JSON:        false,
 			}
-			ocrResp, ocrErr := r.client.Run(ctx, r.opts.Task, ocrReq)
+			ocrResp, inTok, outTok, ocrErr := r.runWithTruncationRetry(ctx, r.opts.Task, ocrReq)
+			totalInTokens += inTok
+			totalOutTokens += outTok
 			if ocrErr != nil {
 				return nil, fmt.Errorf("dococr: ошибка OCR-этапа %q: %w", filename, ocrErr)
+			}
+			if ocrResp.Truncated {
+				anyLLMTruncated = true
 			}
 			if modelUsed == "" && ocrResp.Model != "" {
 				modelUsed = ocrResp.Model
@@ -357,8 +405,15 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 					MaxTokens:   ocrMaxTok,
 					JSON:        false,
 				}
-				if tableResp, tErr := r.client.Run(ctx, r.opts.Task, tableReq); tErr == nil && strings.TrimSpace(tableResp.Text) != "" {
-					tableTexts = append(tableTexts, tableResp.Text)
+				if tableResp, inTok, outTok, tErr := r.runWithTruncationRetry(ctx, r.opts.Task, tableReq); tErr == nil {
+					totalInTokens += inTok
+					totalOutTokens += outTok
+					if tableResp.Truncated {
+						anyLLMTruncated = true
+					}
+					if strings.TrimSpace(tableResp.Text) != "" {
+						tableTexts = append(tableTexts, tableResp.Text)
+					}
 				}
 			}
 			if len(tableTexts) > 0 {
@@ -404,12 +459,16 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 					MaxTokens:   cropMaxTok,
 					JSON:        false,
 				}
-				if cropResp, cErr := r.client.Run(ctx, r.opts.Task, cropReq); cErr == nil && strings.TrimSpace(cropResp.Text) != "" {
-					cropDoc := ParseDocumentText(filename, cropResp.Text)
-					if mergeOCRHeaderFields(doc, cropDoc) {
-						headerImproved = true
+				if cropResp, cErr := r.client.Run(ctx, r.opts.Task, cropReq); cErr == nil {
+					totalInTokens += cropResp.InputTokens
+					totalOutTokens += cropResp.OutputTokens
+					if strings.TrimSpace(cropResp.Text) != "" {
+						cropDoc := ParseDocumentText(filename, cropResp.Text)
+						if mergeOCRHeaderFields(doc, cropDoc) {
+							headerImproved = true
+						}
+						rawCombined += "\n\n--- " + label + " ---\n" + cropResp.Text
 					}
-					rawCombined += "\n\n--- " + label + " ---\n" + cropResp.Text
 				}
 			}
 
@@ -427,6 +486,8 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 		doc.Quality.PageCount = pageCount
 		doc.Quality.Mode = ModeOCRAlgo
 		doc.Quality.RawNotes = truncateRunes(rawCombined, 8000)
+		doc.Quality.InputTokens = totalInTokens
+		doc.Quality.OutputTokens = totalOutTokens
 		if modelUsed != "" {
 			doc.Quality.Model = modelUsed + " + algo"
 		} else {
@@ -441,6 +502,7 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 			doc.Quality.Verify.Improved = true
 			doc.Quality.Verify.Notes = "добор реквизитов шапки по фрагменту скана"
 		}
+		appendPipelineWarnings(doc)
 		return doc, nil
 	}
 
@@ -465,9 +527,14 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 				MaxTokens:   r.opts.MaxTokens,
 				JSON:        false,
 			}
-			ocrResp, ocrErr := r.client.Run(ctx, r.opts.Task, ocrReq)
+			ocrResp, inTok, outTok, ocrErr := r.runWithTruncationRetry(ctx, r.opts.Task, ocrReq)
+			totalInTokens += inTok
+			totalOutTokens += outTok
 			if ocrErr != nil {
 				return nil, fmt.Errorf("dococr: ошибка OCR-этапа %q: %w", filename, ocrErr)
+			}
+			if ocrResp.Truncated {
+				anyLLMTruncated = true
 			}
 			if ocrResp.Model != "" {
 				lastModel = ocrResp.Model
@@ -488,21 +555,45 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 			MaxTokens:   r.opts.MaxTokens,
 			JSON:        true,
 		}
-		jsonResp, jsonErr := r.client.Run(ctx, textTask, jsonReq)
+		jsonResp, inTok, outTok, jsonErr := r.runWithTruncationRetry(ctx, textTask, jsonReq)
+		totalInTokens += inTok
+		totalOutTokens += outTok
 		if jsonErr != nil {
 			return nil, fmt.Errorf("dococr: ошибка структурирования %q: %w", filename, jsonErr)
 		}
 		doc, parseErr := ParseLLMResponse(jsonResp.Text)
+		structModel := jsonResp.Model
+		if (jsonResp.Truncated || parseErr != nil) && len(pageTexts) > 1 {
+			chunkDoc, chModel, chIn, chOut, chTrunc, chErr := r.recognizeTextChunks(ctx, textTask, filename, pageTexts, r.opts.Temperature, max(r.opts.MaxTokens, 16384))
+			totalInTokens += chIn
+			totalOutTokens += chOut
+			if chErr == nil && chunkDoc != nil {
+				doc = chunkDoc
+				parseErr = nil
+				if chModel != "" {
+					structModel = chModel
+				}
+				if chTrunc {
+					anyLLMTruncated = true
+				}
+			} else if jsonResp.Truncated {
+				anyLLMTruncated = true
+			}
+		} else if jsonResp.Truncated {
+			anyLLMTruncated = true
+		}
 		if parseErr != nil {
 			return nil, fmt.Errorf("dococr: %q: %w", filename, parseErr)
 		}
 		doc.Quality.SourceFile = filename
 		doc.Quality.PageCount = pageCount
 		doc.Quality.Mode = ModeTwoStageOCR
-		if lastModel != "" && jsonResp.Model != "" {
-			doc.Quality.Model = lastModel + " -> " + jsonResp.Model
-		} else if jsonResp.Model != "" {
-			doc.Quality.Model = jsonResp.Model
+		doc.Quality.InputTokens = totalInTokens
+		doc.Quality.OutputTokens = totalOutTokens
+		if lastModel != "" && structModel != "" {
+			doc.Quality.Model = lastModel + " -> " + structModel
+		} else if structModel != "" {
+			doc.Quality.Model = structModel
 		} else {
 			doc.Quality.Model = lastModel
 		}
@@ -510,6 +601,7 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 		if r.opts.VerifyWithOCR {
 			doc, _ = r.VerifyDocument(ctx, doc, filename, data, combinedOCR)
 		}
+		appendPipelineWarnings(doc)
 		return doc, nil
 	}
 
@@ -521,31 +613,92 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 		JSON:        true,
 	}
 
-	resp, err := r.client.Run(ctx, task, req)
+	resp, inTok, outTok, err := r.runWithTruncationRetry(ctx, task, req)
+	totalInTokens += inTok
+	totalOutTokens += outTok
 	if err != nil && mime == "application/pdf" && !useVectorText {
 		// Если OpenAI-compatible/локальный сервер отклонил raw PDF — пробуем растеризовать страницы в PNG.
-		if rendered, rErr := renderPDFPagesToPNG(ctx, data, defaultMaxPDFRenderPages); rErr == nil && len(rendered) > 0 {
-			pageCount = len(rendered)
+		if rend, rErr := renderPDFPagesToPNGWithWidth(ctx, data, r.opts.MaxPDFPages, pdfRenderWidth); rErr == nil && len(rend.Pages) > 0 {
+			visionPages = rend.Pages
+			visionMIME = "image/png"
+			pageCount = len(rend.Pages)
+			pdfTruncated = rend.Truncated
+			pdfTotalPages = rend.TotalPages
 			req.Messages = []llm.Message{{
 				Role:  llm.RoleUser,
-				Parts: buildVisionImageParts(buildVisionPrompt(filename, nil), rendered, "image/png"),
+				Parts: buildVisionImageParts(buildVisionPrompt(filename, nil), visionPages, "image/png"),
 			}}
-			resp, err = r.client.Run(ctx, task, req)
+			resp, inTok, outTok, err = r.runWithTruncationRetry(ctx, task, req)
+			totalInTokens += inTok
+			totalOutTokens += outTok
 		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("dococr: ошибка распознавания %q: %w", filename, err)
 	}
 
-	doc, err := ParseLLMResponse(resp.Text)
-	if err != nil {
-		return nil, fmt.Errorf("dococr: %q: %w", filename, err)
+	doc, parseErr := ParseLLMResponse(resp.Text)
+	usedModel := resp.Model
+	if resp.Truncated || (parseErr != nil && resp.Truncated) {
+		if useVectorText && len(textPages) > 1 {
+			chunkDoc, chModel, chIn, chOut, chTrunc, chErr := r.recognizeTextChunks(ctx, task, filename, textPages, r.opts.Temperature, max(r.opts.MaxTokens, 16384))
+			totalInTokens += chIn
+			totalOutTokens += chOut
+			if chErr == nil && chunkDoc != nil {
+				doc = chunkDoc
+				parseErr = nil
+				if chModel != "" {
+					usedModel = chModel
+				}
+				if chTrunc {
+					anyLLMTruncated = true
+				}
+			} else {
+				anyLLMTruncated = true
+			}
+		} else if !useVectorText {
+			if len(visionPages) == 1 && mime == "application/pdf" {
+				if rend, rErr := renderPDFPagesToPNGWithWidth(ctx, data, r.opts.MaxPDFPages, pdfRenderWidth); rErr == nil && len(rend.Pages) > 0 {
+					visionPages = rend.Pages
+					visionMIME = "image/png"
+					pageCount = len(rend.Pages)
+					pdfTruncated = rend.Truncated
+					pdfTotalPages = rend.TotalPages
+				}
+			}
+			if len(visionPages) > 1 {
+				chunkDoc, chModel, chIn, chOut, chTrunc, chErr := r.recognizeVisionChunks(ctx, task, filename, visionPages, visionMIME, r.opts.Temperature, max(r.opts.MaxTokens, 16384))
+				totalInTokens += chIn
+				totalOutTokens += chOut
+				if chErr == nil && chunkDoc != nil {
+					doc = chunkDoc
+					parseErr = nil
+					if chModel != "" {
+						usedModel = chModel
+					}
+					if chTrunc {
+						anyLLMTruncated = true
+					}
+				} else {
+					anyLLMTruncated = true
+				}
+			} else {
+				anyLLMTruncated = true
+			}
+		} else {
+			anyLLMTruncated = true
+		}
+	}
+	if parseErr != nil {
+		return nil, fmt.Errorf("dococr: %q: %w", filename, parseErr)
 	}
 
 	doc.Quality.SourceFile = filename
 	doc.Quality.PageCount = pageCount
 	doc.Quality.Mode = mode
-	doc.Quality.Model = resp.Model
+	doc.Quality.Model = usedModel
+	doc.Quality.InputTokens = totalInTokens
+	doc.Quality.OutputTokens = totalOutTokens
 
 	if sourceText != "" {
 		VerifyAgainstText(doc, sourceText)
@@ -555,6 +708,7 @@ func (r *Recognizer) RecognizeBytes(ctx context.Context, filename string, data [
 	if r.opts.VerifyWithOCR {
 		doc, _ = r.VerifyDocument(ctx, doc, filename, data, sourceText)
 	}
+	appendPipelineWarnings(doc)
 	return doc, nil
 }
 
@@ -704,4 +858,200 @@ func mergeCounterpartyFields(dst *Counterparty, src Counterparty) bool {
 		improved = true
 	}
 	return improved
+}
+
+func (r *Recognizer) runWithTruncationRetry(ctx context.Context, task string, req llm.ChatRequest) (resp llm.ChatResponse, inTok, outTok int, err error) {
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = llm.DefaultDocMaxTokens
+	}
+	resp, err = r.client.Run(ctx, task, req)
+	if err != nil {
+		return llm.ChatResponse{}, 0, 0, err
+	}
+	inTok += resp.InputTokens
+	outTok += resp.OutputTokens
+	if !resp.Truncated {
+		return resp, inTok, outTok, nil
+	}
+
+	nextMax := req.MaxTokens * 2
+	if nextMax < 16384 {
+		nextMax = 16384
+	}
+	if nextMax > 65536 {
+		nextMax = 65536
+	}
+	if nextMax > req.MaxTokens {
+		retryReq := req
+		retryReq.MaxTokens = nextMax
+		if retryResp, rErr := r.client.Run(ctx, task, retryReq); rErr == nil {
+			inTok += retryResp.InputTokens
+			outTok += retryResp.OutputTokens
+			return retryResp, inTok, outTok, nil
+		}
+	}
+	return resp, inTok, outTok, nil
+}
+
+func (r *Recognizer) recognizeTextChunks(ctx context.Context, task, filename string, pages []string, temp float64, maxTok int) (*Document, string, int, int, bool, error) {
+	if len(pages) == 0 {
+		return nil, "", 0, 0, false, fmt.Errorf("empty pages")
+	}
+	if len(pages) == 1 {
+		req := llm.ChatRequest{
+			System:      systemPrompt,
+			Messages:    []llm.Message{{Role: llm.RoleUser, Parts: []llm.Part{llm.TextPart(buildTextPrompt(filename, pages))}}},
+			Temperature: temp,
+			MaxTokens:   maxTok,
+			JSON:        true,
+		}
+		resp, inTok, outTok, err := r.runWithTruncationRetry(ctx, task, req)
+		if err != nil {
+			return nil, "", inTok, outTok, resp.Truncated, err
+		}
+		doc, pErr := ParseLLMResponse(resp.Text)
+		if pErr != nil {
+			return nil, resp.Model, inTok, outTok, resp.Truncated, pErr
+		}
+		return doc, resp.Model, inTok, outTok, resp.Truncated, nil
+	}
+
+	mid := len(pages) / 2
+	left, m1, in1, out1, tr1, err1 := r.recognizeTextChunks(ctx, task, filename, pages[:mid], temp, maxTok)
+	right, m2, in2, out2, tr2, err2 := r.recognizeTextChunks(ctx, task, filename, pages[mid:], temp, maxTok)
+	inTot := in1 + in2
+	outTot := out1 + out2
+	model := m1
+	if model == "" {
+		model = m2
+	}
+	if err1 != nil && err2 != nil {
+		return nil, model, inTot, outTot, tr1 || tr2, err1
+	}
+	if err1 != nil {
+		return right, model, inTot, outTot, true, nil
+	}
+	if err2 != nil {
+		return left, model, inTot, outTot, true, nil
+	}
+	return mergeChunkDocuments([]*Document{left, right}), model, inTot, outTot, tr1 || tr2, nil
+}
+
+func (r *Recognizer) recognizeVisionChunks(ctx context.Context, task, filename string, pages [][]byte, mime string, temp float64, maxTok int) (*Document, string, int, int, bool, error) {
+	if len(pages) == 0 {
+		return nil, "", 0, 0, false, fmt.Errorf("empty vision pages")
+	}
+	if len(pages) == 1 {
+		req := llm.ChatRequest{
+			System:      systemPrompt,
+			Messages:    []llm.Message{{Role: llm.RoleUser, Parts: buildVisionImageParts(buildVisionPrompt(filename, nil), pages, mime)}},
+			Temperature: temp,
+			MaxTokens:   maxTok,
+			JSON:        true,
+		}
+		resp, inTok, outTok, err := r.runWithTruncationRetry(ctx, task, req)
+		if err != nil {
+			return nil, "", inTok, outTok, resp.Truncated, err
+		}
+		doc, pErr := ParseLLMResponse(resp.Text)
+		if pErr != nil {
+			return nil, resp.Model, inTok, outTok, resp.Truncated, pErr
+		}
+		return doc, resp.Model, inTok, outTok, resp.Truncated, nil
+	}
+
+	mid := len(pages) / 2
+	left, m1, in1, out1, tr1, err1 := r.recognizeVisionChunks(ctx, task, filename, pages[:mid], mime, temp, maxTok)
+	right, m2, in2, out2, tr2, err2 := r.recognizeVisionChunks(ctx, task, filename, pages[mid:], mime, temp, maxTok)
+	inTot := in1 + in2
+	outTot := out1 + out2
+	model := m1
+	if model == "" {
+		model = m2
+	}
+	if err1 != nil && err2 != nil {
+		return nil, model, inTot, outTot, tr1 || tr2, err1
+	}
+	if err1 != nil {
+		return right, model, inTot, outTot, true, nil
+	}
+	if err2 != nil {
+		return left, model, inTot, outTot, true, nil
+	}
+	return mergeChunkDocuments([]*Document{left, right}), model, inTot, outTot, tr1 || tr2, nil
+}
+
+func mergeChunkDocuments(chunks []*Document) *Document {
+	var valid []*Document
+	for _, c := range chunks {
+		if c != nil {
+			valid = append(valid, c)
+		}
+	}
+	if len(valid) == 0 {
+		return &Document{}
+	}
+	if len(valid) == 1 {
+		return valid[0]
+	}
+
+	out := &Document{
+		Header: valid[0].Header,
+		Quality: valid[0].Quality,
+	}
+	seenItems := make(map[string]bool)
+	lastLineNo := 0
+
+	for ci, c := range valid {
+		if ci > 0 {
+			if (out.Header.DocType == "" || out.Header.DocType == DocTypeOther) && c.Header.DocType != "" && c.Header.DocType != DocTypeOther {
+				out.Header.DocType = c.Header.DocType
+			}
+			if out.Header.Number == "" && c.Header.Number != "" {
+				out.Header.Number = c.Header.Number
+			}
+			if out.Header.Date == "" && c.Header.Date != "" {
+				out.Header.Date = c.Header.Date
+			}
+			if out.Header.Currency == "" && c.Header.Currency != "" {
+				out.Header.Currency = c.Header.Currency
+			}
+			if out.Header.Contract == "" && c.Header.Contract != "" {
+				out.Header.Contract = c.Header.Contract
+			}
+			if out.Header.PaymentPurpose == "" && c.Header.PaymentPurpose != "" {
+				out.Header.PaymentPurpose = c.Header.PaymentPurpose
+			}
+			mergeCounterpartyFields(&out.Header.Seller, c.Header.Seller)
+			mergeCounterpartyFields(&out.Header.Buyer, c.Header.Buyer)
+			if !c.Header.Totals.TotalWithVAT.IsZero() || !c.Header.Totals.AmountWithoutVAT.IsZero() || !c.Header.Totals.VATAmount.IsZero() {
+				out.Header.Totals = c.Header.Totals
+			}
+		}
+
+		chunkKeys := make([]string, 0, len(c.Items))
+		for _, it := range c.Items {
+			normKey := fmt.Sprintf("%d|%s|%s|%s|%s",
+				it.LineNo,
+				strings.ToLower(strings.TrimSpace(it.Name)),
+				it.Quantity.String(),
+				it.Price.String(),
+				it.AmountWithVAT.String(),
+			)
+			if ci > 0 && it.LineNo > 0 && seenItems[normKey] {
+				continue
+			}
+			if it.LineNo <= lastLineNo {
+				it.LineNo = lastLineNo + 1
+			}
+			lastLineNo = it.LineNo
+			out.Items = append(out.Items, it)
+			chunkKeys = append(chunkKeys, normKey)
+		}
+		for _, k := range chunkKeys {
+			seenItems[k] = true
+		}
+		out.Warnings = append(out.Warnings, c.Warnings...)
+	}
+	return out
 }

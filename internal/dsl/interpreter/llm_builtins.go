@@ -12,7 +12,13 @@ import (
 	"github.com/ivantit66/onebase/internal/llm"
 )
 
-// AIRequest — запрос к ИИ-помощнику из DSL. Если ImageB64 непуст, это
+// AIImagePart — бинарное вложение (страница/изображение/PDF) для мультимодального AIRequest.
+type AIImagePart struct {
+	ImageB64 string
+	MimeType string
+}
+
+// AIRequest — запрос к ИИ-помощнику из DSL. Если ImageB64 или Images непусты, это
 // мультимодальный (vision) запрос распознавания.
 type AIRequest struct {
 	Task        string // профиль маршрутизации: "анализ" | "документы" | ...
@@ -20,8 +26,10 @@ type AIRequest struct {
 	Prompt      string // пользовательский промпт
 	JSON        bool   // запросить строгий JSON
 	Temperature float64
-	ImageB64    string // base64 изображения/PDF (для vision)
+	MaxTokens   int
+	ImageB64    string        // base64 изображения/PDF (для vision)
 	MimeType    string
+	Images      []AIImagePart // все страницы/изображения при многостраничном документе
 }
 
 // AIAssistant — минимальный интерфейс ИИ-помощника для DSL-функций. Конкретная
@@ -164,11 +172,18 @@ type aiDocClient struct {
 
 func (c *aiDocClient) Run(_ context.Context, task string, req llm.ChatRequest) (llm.ChatResponse, error) {
 	var prompt, b64, mime string
+	var images []AIImagePart
 	for _, m := range req.Messages {
 		for _, p := range m.Parts {
 			if p.ImageB64 != "" {
-				b64 = p.ImageB64
-				mime = p.MimeType
+				if b64 == "" {
+					b64 = p.ImageB64
+					mime = p.MimeType
+				}
+				images = append(images, AIImagePart{
+					ImageB64: p.ImageB64,
+					MimeType: p.MimeType,
+				})
 			} else if p.Text != "" {
 				if prompt != "" {
 					prompt += "\n"
@@ -183,8 +198,10 @@ func (c *aiDocClient) Run(_ context.Context, task string, req llm.ChatRequest) (
 		Prompt:      prompt,
 		JSON:        req.JSON,
 		Temperature: req.Temperature,
+		MaxTokens:   req.MaxTokens,
 		ImageB64:    b64,
 		MimeType:    mime,
+		Images:      images,
 	})
 	if err != nil {
 		return llm.ChatResponse{}, err

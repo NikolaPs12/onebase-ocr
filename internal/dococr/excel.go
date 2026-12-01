@@ -77,8 +77,8 @@ type excelStyles struct {
 }
 
 func newExcelStyles(f *excelize.File) excelStyles {
-	moneyFmt := "#,##0.00"
-	qtyFmt := "#,##0.####"
+	moneyFmt := "0.00"
+	qtyFmt := "General"
 	dateFmt := "dd.mm.yyyy"
 	textFmt := "@"
 

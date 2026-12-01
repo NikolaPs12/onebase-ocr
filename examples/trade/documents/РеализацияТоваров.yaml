@@ -8,6 +8,8 @@ numerator:
 fields:
   - name: Номер
     type: string
+  - name: ВходящийНомер
+    type: string
   - name: Дата
     type: date
     # Значения по умолчанию (план 153): подставляются при создании нового

@@ -66,6 +66,8 @@ func (r ChatRequest) HasImages() bool {
 type ChatResponse struct {
 	Text         string
 	Model        string // какая модель фактически ответила (важно при фолбэке)
+	FinishReason string // причина остановки генерации у провайдера (length/max_tokens/MAX_TOKENS/stop)
+	Truncated    bool   // true, если ответ оборван по лимиту выходных токенов
 	InputTokens  int
 	OutputTokens int
 }

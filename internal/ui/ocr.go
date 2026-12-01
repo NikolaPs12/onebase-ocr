@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,6 +25,8 @@ import (
 	"github.com/ivantit66/onebase/internal/metadata"
 	"github.com/ivantit66/onebase/internal/runtime"
 	"github.com/ivantit66/onebase/internal/storage"
+	"github.com/shopspring/decimal"
+	"golang.org/x/net/idna"
 )
 
 type localModelOption struct {
@@ -32,7 +37,7 @@ type localModelOption struct {
 
 // discoverLocalModels опрашивает локальные серверы моделей (LM Studio, Ollama)
 // и объединяет найденные модели с уже известными локальными моделями ПК.
-func (s *Server) discoverLocalModels(ctx context.Context, stored llm.Config) []localModelOption {
+func (s *Server) discoverLocalModels(ctx context.Context, stored llm.Config, probeLocal bool) []localModelOption {
 	seen := make(map[string]int)
 	var out []localModelOption
 	add := func(id, source string, live bool) {
@@ -55,41 +60,43 @@ func (s *Server) discoverLocalModels(ctx context.Context, stored llm.Config) []l
 		out = append(out, localModelOption{ID: id, Source: source, Live: live})
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
-	defer cancel()
-	client := &http.Client{Timeout: 800 * time.Millisecond}
+	if probeLocal {
+		probeCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		defer cancel()
+		client := &http.Client{Timeout: 800 * time.Millisecond}
 
-	// 1. LM Studio (OpenAI-compatible /v1/models)
-	if req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://127.0.0.1:1234/v1/models", nil); err == nil {
-		if resp, err := client.Do(req); err == nil {
-			var payload struct {
-				Data []struct {
-					ID string `json:"id"`
-				} `json:"data"`
-			}
-			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&payload) == nil {
-				for _, m := range payload.Data {
-					add(m.ID, "LM Studio", true)
+		// 1. LM Studio (OpenAI-compatible /v1/models)
+		if req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://127.0.0.1:1234/v1/models", nil); err == nil {
+			if resp, err := client.Do(req); err == nil {
+				var payload struct {
+					Data []struct {
+						ID string `json:"id"`
+					} `json:"data"`
 				}
+				if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&payload) == nil {
+					for _, m := range payload.Data {
+						add(m.ID, "LM Studio", true)
+					}
+				}
+				_ = resp.Body.Close()
 			}
-			_ = resp.Body.Close()
 		}
-	}
 
-	// 2. Ollama (/api/tags)
-	if req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://127.0.0.1:11434/api/tags", nil); err == nil {
-		if resp, err := client.Do(req); err == nil {
-			var payload struct {
-				Models []struct {
-					Name string `json:"name"`
-				} `json:"models"`
-			}
-			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&payload) == nil {
-				for _, m := range payload.Models {
-					add(m.Name, "Ollama", true)
+		// 2. Ollama (/api/tags)
+		if req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://127.0.0.1:11434/api/tags", nil); err == nil {
+			if resp, err := client.Do(req); err == nil {
+				var payload struct {
+					Models []struct {
+						Name string `json:"name"`
+					} `json:"models"`
 				}
+				if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&payload) == nil {
+					for _, m := range payload.Models {
+						add(m.Name, "Ollama", true)
+					}
+				}
+				_ = resp.Body.Close()
 			}
-			_ = resp.Body.Close()
 		}
 	}
 
@@ -136,8 +143,12 @@ func (s *Server) discoverLocalModels(ctx context.Context, stored llm.Config) []l
 
 // ocrLocalModels возвращает JSON со списком локальных моделей на ПК.
 func (s *Server) ocrLocalModels(w http.ResponseWriter, r *http.Request) {
+	if !s.aiDataAllowed(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Доступ к OCR ограничен"})
+		return
+	}
 	cfg, _ := s.store.GetLLMConfig(r.Context())
-	models := s.discoverLocalModels(r.Context(), cfg)
+	models := s.discoverLocalModels(r.Context(), cfg, s.isAdmin(r))
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
@@ -145,9 +156,14 @@ func (s *Server) ocrLocalModels(w http.ResponseWriter, r *http.Request) {
 // настройки локального/API режимов для выписки текста и обработки данных,
 // предпросмотра и выгрузки результата в Excel (.xlsx) или создания черновика в базе.
 func (s *Server) ocrPage(w http.ResponseWriter, r *http.Request) {
+	if !s.aiDataAllowed(r) {
+		s.renderForbidden(w, r)
+		return
+	}
 	cfg, err := s.store.GetLLMConfig(r.Context())
 	configured := err == nil && cfg.Enabled && len(cfg.Models) > 0
 
+	isAdmin := s.isAdmin(r)
 	canDraft := s.aiDataAllowed(r)
 	var docEntities []string
 	if canDraft {
@@ -157,7 +173,8 @@ func (s *Server) ocrPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "page-ocr", map[string]any{
 		"CurrentSubsystem": "__ocr__",
 		"Configured":       configured,
-		"LocalModels":      s.discoverLocalModels(r.Context(), cfg),
+		"IsAdmin":          isAdmin,
+		"LocalModels":      s.discoverLocalModels(r.Context(), cfg, isAdmin),
 		"CanCreateDraft":   canDraft && len(docEntities) > 0,
 		"DocumentEntities": docEntities,
 	})
@@ -193,6 +210,11 @@ type ocrRecognizeResponse struct {
 // ocrRecognize принимает один или несколько файлов (PNG/JPEG/WEBP/PDF) через
 // multipart/form-data, распознаёт их через dococr.Recognizer и возвращает JSON.
 func (s *Server) ocrRecognize(w http.ResponseWriter, r *http.Request) {
+	if !s.aiDataAllowed(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Распознавание документов (OCR) вам недоступно"})
+		return
+	}
+
 	user := auth.UserFromContext(r.Context())
 	limitKey := "anon"
 	if user != nil {
@@ -205,15 +227,21 @@ func (s *Server) ocrRecognize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cap := s.store.GetAIDailyTokenCap(r.Context()); cap > 0 {
+	dailyCap := s.store.GetAIDailyTokenCap(r.Context())
+	checkCapExceeded := func() bool {
+		if dailyCap <= 0 {
+			return false
+		}
 		now := time.Now()
 		midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-		if used, err := s.store.AITokensUsedSince(r.Context(), midnight); err == nil && used >= cap {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"error": "Суточный лимит токенов ИИ исчерпан — попробуйте завтра или увеличьте ai.daily_token_cap.",
-			})
-			return
-		}
+		used, err := s.store.AITokensUsedSince(r.Context(), midnight)
+		return err == nil && used >= dailyCap
+	}
+	if checkCapExceeded() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"error": "Суточный лимит токенов ИИ исчерпан — попробуйте завтра или увеличьте ai.daily_token_cap.",
+		})
+		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, int64(dococr.MaxFileSize)*4)
@@ -222,11 +250,51 @@ func (s *Server) ocrRecognize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg, customPipeline, algoParse, cfgErr := buildOCRConfigFromRequest(r)
-	if cfgErr != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": cfgErr.Error()})
-		return
+	isAdmin := s.isAdmin(r)
+	if !isAdmin {
+		if rawOCRURL := strings.TrimSpace(r.FormValue("ocr_base_url")); rawOCRURL != "" {
+			if err := validateOCRBaseURL(r.Context(), rawOCRURL); err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		if rawAnURL := strings.TrimSpace(r.FormValue("analysis_base_url")); rawAnURL != "" {
+			if err := validateOCRBaseURL(r.Context(), rawAnURL); err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		if hasCustomOCREndpointParams(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "Указание произвольных URL, провайдеров и API-ключей OCR разрешено только администратору",
+			})
+			return
+		}
+	} else {
+		for _, field := range []string{"ocr_base_url", "analysis_base_url"} {
+			if rawURL := strings.TrimSpace(r.FormValue(field)); rawURL != "" {
+				if err := validateOCRAdminURL(rawURL); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+					return
+				}
+			}
+		}
 	}
+
+	var cfg llm.Config
+	var customPipeline, algoParse bool
+	var cfgErr error
+	if isAdmin {
+		cfg, customPipeline, algoParse, cfgErr = buildOCRConfigFromRequest(r)
+		if cfgErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": cfgErr.Error()})
+			return
+		}
+	} else {
+		anMode := strings.ToLower(strings.TrimSpace(r.FormValue("analysis_mode")))
+		algoParse = anMode == "algo"
+	}
+
 	if !customPipeline {
 		storedCfg, err := s.store.GetLLMConfig(r.Context())
 		if err != nil {
@@ -272,6 +340,13 @@ func (s *Server) ocrRecognize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, fh := range files {
+		if checkCapExceeded() {
+			result.Errors = append(result.Errors, dococr.FileError{
+				File:  fh.Filename,
+				Error: "суточный лимит токенов ИИ исчерпан",
+			})
+			continue
+		}
 		if fh.Size > dococr.MaxFileSize {
 			result.Errors = append(result.Errors, dococr.FileError{
 				File:  fh.Filename,
@@ -309,17 +384,19 @@ func (s *Server) ocrRecognize(w http.ResponseWriter, r *http.Request) {
 		if recErr != nil {
 			result.Errors = append(result.Errors, dococr.FileError{
 				File:  fh.Filename,
-				Error: llm.SafeErr(recErr),
+				Error: safeOCRError(recErr),
 			})
 			continue
 		}
 		result.Documents = append(result.Documents, doc)
 
 		entry := storage.AIAuditEntry{
-			Task:  llm.TaskDocuments,
-			Model: doc.Quality.Model,
-			Query: "ocr:" + fh.Filename,
-			Rows:  len(doc.Items),
+			Task:         llm.TaskDocuments,
+			Model:        doc.Quality.Model,
+			Query:        "ocr:" + fh.Filename,
+			Rows:         len(doc.Items),
+			InputTokens:  doc.Quality.InputTokens,
+			OutputTokens: doc.Quality.OutputTokens,
 		}
 		if user != nil {
 			entry.UserID, entry.UserLogin = user.ID, user.Login
@@ -353,7 +430,26 @@ func (s *Server) ocrRecognize(w http.ResponseWriter, r *http.Request) {
 
 			resp.Suggestions = make([]ocrEntitySuggestion, len(result.Documents))
 			for i, doc := range result.Documents {
-				resp.Suggestions[i] = resolveOCREntitySuggestion(r.Context(), entityMode, manualEntity, doc, docEntities, ourOrgINNs, aiRunner, aiTask)
+				docRunner := aiRunner
+				if docRunner != nil && checkCapExceeded() {
+					docRunner = nil
+				}
+				sug, usage := resolveOCREntitySuggestion(r.Context(), entityMode, manualEntity, doc, docEntities, ourOrgINNs, docRunner, aiTask)
+				resp.Suggestions[i] = sug
+				if usage.UsedAI {
+					aiEntry := storage.AIAuditEntry{
+						Task:         aiTask,
+						Model:        usage.Model,
+						Query:        "ocr-classify:" + doc.Quality.SourceFile,
+						Rows:         1,
+						InputTokens:  usage.InputTokens,
+						OutputTokens: usage.OutputTokens,
+					}
+					if user != nil {
+						aiEntry.UserID, aiEntry.UserLogin = user.ID, user.Login
+					}
+					s.store.LogAIQuery(r.Context(), aiEntry)
+				}
 			}
 		}
 	}
@@ -445,6 +541,10 @@ func (s *Server) saveOCRArchiveFiles(resp *ocrRecognizeResponse) {
 
 // ocrExportExcel принимает JSON BatchResult и отдаёт сформированный .xlsx.
 func (s *Server) ocrExportExcel(w http.ResponseWriter, r *http.Request) {
+	if !s.aiDataAllowed(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Выгрузка отчёта OCR вам недоступна"})
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
 	var batch dococr.BatchResult
 	if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
@@ -486,6 +586,14 @@ func (s *Server) ocrCreateDraft(w http.ResponseWriter, r *http.Request) {
 	}
 
 	fields, tpRows := s.prepareOCRDraftFields(r.Context(), entity, &req.Document)
+	if dupID, dupNum, ok := s.findDuplicateOCRDraft(r.Context(), entity, fields, &req.Document); ok {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":       fmt.Sprintf("Дубликат документа: %s с входящим номером %q от %s уже загружен (№%s)", entity.Name, req.Document.Header.Number, ocrNormalizeDateString(req.Document.Header.Date), dupNum),
+			"duplicate":   true,
+			"existing_id": dupID,
+		})
+		return
+	}
 	s.executeAIDraft(w, r, metadata.KindDocument, entity.Name, fields, tpRows)
 }
 
@@ -576,6 +684,26 @@ func (s *Server) prepareOCRDraftFields(ctx context.Context, entity *metadata.Ent
 	setNumIfNonZero(doc.Header.Totals.AmountWithoutVAT.InexactFloat64(), "СуммаБезНДС", "AmountWithoutVAT")
 	setNumIfNonZero(doc.Header.Totals.VATAmount.InexactFloat64(), "СуммаНДС", "НДС", "VATAmount")
 
+	if f := findOCRField(entity.Fields, "СпособУчетаНДС"); f != nil {
+		vatMode := detectOCRVATMode(doc.Items)
+		if metadata.IsEnum(f.Type) {
+			enumName := f.EnumName
+			if enumName == "" {
+				enumName = metadata.EnumTypeName(f.Type)
+			}
+			if en := s.reg.GetEnum(enumName); en != nil {
+				for _, v := range en.Values {
+					if strings.EqualFold(v, vatMode) {
+						fields[f.Name] = v
+						break
+					}
+				}
+			}
+		} else {
+			fields[f.Name] = vatMode
+		}
+	}
+
 	if doc.Header.Contract != "" {
 		if f := findOCRField(entity.Fields, "Договор", "Основание", "Contract"); f != nil {
 			if val, ok := resolver.resolveOptionalTextOrRef(*f, doc.Header.Contract); ok {
@@ -634,6 +762,7 @@ func (s *Server) prepareOCRDraftFields(ctx context.Context, entity *metadata.Ent
 			}
 			setRowNum(it.Quantity.InexactFloat64(), "Количество", "КолВо", "Quantity")
 			setRowNum(it.Price.InexactFloat64(), "Цена", "Price")
+			setRowNum(it.AmountWithoutVAT.InexactFloat64(), "СуммаБезНДС", "AmountWithoutVAT")
 			setRowNum(it.VATAmount.InexactFloat64(), "СуммаНДС", "НДС", "VATAmount")
 			rowTotal := it.AmountWithVAT.InexactFloat64()
 			if rowTotal == 0 {
@@ -1269,7 +1398,7 @@ func resolveStageEndpoint(epName, stageLabel, mode, provider, baseURL, apiKey, m
 				Name:      modelName,
 				Endpoint:  epName,
 				Vision:    vision,
-				MaxTokens: 4096,
+				MaxTokens: 0,
 			}, nil
 	}
 
@@ -1308,7 +1437,7 @@ func resolveStageEndpoint(epName, stageLabel, mode, provider, baseURL, apiKey, m
 			Name:      modelName,
 			Endpoint:  epName,
 			Vision:    vision,
-			MaxTokens: 4096,
+			MaxTokens: 0,
 		}, nil
 }
 
@@ -1343,6 +1472,13 @@ func (s *Server) collectOurOrgINNs(ctx context.Context) map[string]bool {
 	return out
 }
 
+type ocrAISuggestionUsage struct {
+	UsedAI       bool
+	Model        string
+	InputTokens  int
+	OutputTokens int
+}
+
 func resolveOCREntitySuggestion(
 	ctx context.Context,
 	mode string,
@@ -1352,9 +1488,9 @@ func resolveOCREntitySuggestion(
 	ourOrgINNs map[string]bool,
 	aiRunner *llm.Runner,
 	aiTask string,
-) ocrEntitySuggestion {
+) (ocrEntitySuggestion, ocrAISuggestionUsage) {
 	if len(entities) == 0 {
-		return ocrEntitySuggestion{}
+		return ocrEntitySuggestion{}, ocrAISuggestionUsage{}
 	}
 	hasEntity := func(name string) (string, bool) {
 		for _, e := range entities {
@@ -1367,22 +1503,25 @@ func resolveOCREntitySuggestion(
 
 	if mode == "manual" {
 		if match, ok := hasEntity(manualEntity); ok {
-			return ocrEntitySuggestion{Entity: match, Source: "manual", Reason: "выбрано вручную"}
+			return ocrEntitySuggestion{Entity: match, Source: "manual", Reason: "выбрано вручную"}, ocrAISuggestionUsage{}
 		}
 		ent, reason := suggestDocumentEntityAlgo(doc, entities, ourOrgINNs)
-		return ocrEntitySuggestion{Entity: ent, Source: "manual", Reason: reason}
+		return ocrEntitySuggestion{Entity: ent, Source: "manual", Reason: reason}, ocrAISuggestionUsage{}
 	}
 
 	if mode == "ai" && aiRunner != nil {
-		if ent, reason, ok := suggestDocumentEntityAI(ctx, aiRunner, aiTask, doc, entities, ourOrgINNs); ok {
-			return ocrEntitySuggestion{Entity: ent, Source: "ai", Reason: reason}
+		if ent, reason, usage, ok := suggestDocumentEntityAI(ctx, aiRunner, aiTask, doc, entities, ourOrgINNs); ok {
+			return ocrEntitySuggestion{Entity: ent, Source: "ai", Reason: reason}, usage
+		} else if usage.UsedAI {
+			ent, reason := suggestDocumentEntityAlgo(doc, entities, ourOrgINNs)
+			return ocrEntitySuggestion{Entity: ent, Source: "algo", Reason: "ИИ недоступен — " + reason}, usage
 		}
 		ent, reason := suggestDocumentEntityAlgo(doc, entities, ourOrgINNs)
-		return ocrEntitySuggestion{Entity: ent, Source: "algo", Reason: "ИИ недоступен — " + reason}
+		return ocrEntitySuggestion{Entity: ent, Source: "algo", Reason: "ИИ недоступен — " + reason}, ocrAISuggestionUsage{}
 	}
 
 	ent, reason := suggestDocumentEntityAlgo(doc, entities, ourOrgINNs)
-	return ocrEntitySuggestion{Entity: ent, Source: "algo", Reason: reason}
+	return ocrEntitySuggestion{Entity: ent, Source: "algo", Reason: reason}, ocrAISuggestionUsage{}
 }
 
 // suggestDocumentEntityAlgo определяет наиболее подходящий вид документа конфигурации
@@ -1513,9 +1652,9 @@ func suggestDocumentEntityAI(
 	doc *dococr.Document,
 	entities []string,
 	ourOrgINNs map[string]bool,
-) (string, string, bool) {
+) (string, string, ocrAISuggestionUsage, bool) {
 	if runner == nil || doc == nil || len(entities) == 0 {
-		return "", "", false
+		return "", "", ocrAISuggestionUsage{}, false
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Выбери ОДИН наиболее подходящий вид документа конфигурации из списка: %s.\n", strings.Join(entities, ", "))
@@ -1542,7 +1681,13 @@ func suggestDocumentEntityAI(
 		JSON:        true,
 	})
 	if err != nil {
-		return "", "", false
+		return "", "", ocrAISuggestionUsage{}, false
+	}
+	usage := ocrAISuggestionUsage{
+		UsedAI:       true,
+		Model:        resp.Model,
+		InputTokens:  resp.InputTokens,
+		OutputTokens: resp.OutputTokens,
 	}
 	text := strings.TrimSpace(resp.Text)
 	if start := strings.IndexByte(text, '{'); start >= 0 {
@@ -1555,7 +1700,7 @@ func suggestDocumentEntityAI(
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
-		return "", "", false
+		return "", "", usage, false
 	}
 	for _, e := range entities {
 		if strings.EqualFold(e, strings.TrimSpace(parsed.Entity)) {
@@ -1563,8 +1708,291 @@ func suggestDocumentEntityAI(
 			if reason == "" {
 				reason = "выбрано ИИ"
 			}
-			return e, reason, true
+			return e, reason, usage, true
+		}
+	}
+	return "", "", usage, false
+}
+
+func detectOCRVATMode(items []dococr.LineItem) string {
+	votesTop, votesIncl := 0, 0
+	tol := decimal.NewFromFloat(0.05)
+	for _, it := range items {
+		if !it.Quantity.IsPositive() || !it.Price.IsPositive() || !it.VATAmount.IsPositive() {
+			continue
+		}
+		prod := it.Quantity.Mul(it.Price).Round(2)
+		diffNoVAT := prod.Sub(it.AmountWithoutVAT).Abs()
+		diffWithVAT := prod.Sub(it.AmountWithVAT).Abs()
+		if it.AmountWithoutVAT.IsPositive() && diffNoVAT.LessThanOrEqual(tol) && diffWithVAT.GreaterThan(tol) {
+			votesTop++
+		} else if it.AmountWithVAT.IsPositive() && diffWithVAT.LessThanOrEqual(tol) {
+			votesIncl++
+		}
+	}
+	if votesTop > votesIncl {
+		return "Сверху"
+	}
+	return "ВТомЧисле"
+}
+
+func (s *Server) findDuplicateOCRDraft(ctx context.Context, entity *metadata.Entity, fields map[string]any, doc *dococr.Document) (existingID, existingNumber string, found bool) {
+	if s == nil || s.store == nil || entity == nil || doc == nil {
+		return "", "", false
+	}
+	incomingNum := strings.TrimSpace(doc.Header.Number)
+	if incomingNum == "" {
+		return "", "", false
+	}
+	dateStr := ocrNormalizeDateString(doc.Header.Date)
+	outgoing := s.isOCROutgoingEntity(ctx, entity, doc)
+	counterparty := doc.Header.Seller
+	if outgoing {
+		counterparty = doc.Header.Buyer
+	}
+	cpINN := strings.TrimSpace(counterparty.INN)
+	cpName := ocrNormalizeMatchText(counterparty.Name)
+
+	orgField := findOCRField(entity.Fields, "Организация", "НашаОрганизация", "Organization")
+	var orgID string
+	if orgField != nil {
+		if v, ok := fields[orgField.Name]; ok && v != nil {
+			orgID = strings.TrimSpace(fmt.Sprint(v))
+		}
+	}
+	var cpCandidates []string
+	if outgoing {
+		cpCandidates = []string{"Покупатель", "Заказчик", "Клиент", "Контрагент", "Counterparty"}
+	} else {
+		cpCandidates = []string{"Поставщик", "Продавец", "Исполнитель", "Контрагент", "Counterparty"}
+	}
+	cpField := findOCRField(entity.Fields, cpCandidates...)
+	var cpID string
+	if cpField != nil {
+		if v, ok := fields[cpField.Name]; ok && v != nil {
+			cpID = strings.TrimSpace(fmt.Sprint(v))
+		}
+	}
+	var cpRefEntity *metadata.Entity
+	if cpField != nil && metadata.IsReference(cpField.Type) {
+		cpRefEntity = s.reg.GetEntity(cpField.RefEntity)
+	}
+
+	inNumField := findOCRField(entity.Fields, "ВходящийНомер")
+	if inNumField == nil && entity.Numerator == nil {
+		inNumField = findOCRField(entity.Fields, "НомерДокумента", "Номер", "Number")
+	}
+	if inNumField == nil {
+		return "", "", false
+	}
+	dateField := findOCRField(entity.Fields, "Дата", "ДатаДокумента", "Date")
+
+	const pageSize = 500
+	for offset := 0; ; offset += pageSize {
+		params, err := s.rowFilterFor(ctx, entity, "read", storage.ListParams{Limit: pageSize, Offset: offset})
+		if err != nil {
+			break
+		}
+		rows, err := s.store.List(ctx, entity.Name, entity, params)
+		if err != nil || len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			if del, _ := row["ПометкаУдаления"].(bool); del {
+				continue
+			}
+			if del, _ := row["deletion_mark"].(bool); del {
+				continue
+			}
+			rowInNum := strings.TrimSpace(fmt.Sprint(row[inNumField.Name]))
+			if rowInNum == "" || rowInNum == "<nil>" || !strings.EqualFold(rowInNum, incomingNum) {
+				continue
+			}
+			if dateField != nil && dateStr != "" {
+				var rowDate string
+				switch dv := row[dateField.Name].(type) {
+				case time.Time:
+					rowDate = dv.Format("2006-01-02")
+				default:
+					rowDate = ocrNormalizeDateString(fmt.Sprint(dv))
+				}
+				if rowDate != dateStr {
+					continue
+				}
+			}
+			if orgField != nil && orgID != "" {
+				rowOrg := strings.TrimSpace(fmt.Sprint(row[orgField.Name]))
+				if rowOrg != "" && rowOrg != "<nil>" && !strings.EqualFold(rowOrg, orgID) {
+					continue
+				}
+			}
+			if cpField != nil {
+				rowCP := strings.TrimSpace(fmt.Sprint(row[cpField.Name]))
+				matchedCP := false
+				if cpID != "" && strings.EqualFold(rowCP, cpID) {
+					matchedCP = true
+				} else if cpRefEntity != nil && rowCP != "" && rowCP != "<nil>" {
+					if uid, uerr := uuid.Parse(rowCP); uerr == nil {
+						if cpRow, gerr := s.store.GetByID(ctx, cpRefEntity.Name, uid, cpRefEntity); gerr == nil {
+							rowINN := strings.TrimSpace(fmt.Sprint(cpRow["ИНН"]))
+							if rowINN == "" || rowINN == "<nil>" {
+								rowINN = strings.TrimSpace(fmt.Sprint(cpRow["INN"]))
+							}
+							rowName := ocrNormalizeMatchText(fmt.Sprint(cpRow["Наименование"]))
+							if cpINN != "" && rowINN != "" && rowINN != "<nil>" && cpINN == rowINN {
+								matchedCP = true
+							} else if cpName != "" && rowName == cpName {
+								matchedCP = true
+							}
+						}
+					}
+				} else if cpName != "" && ocrNormalizeMatchText(rowCP) == cpName {
+					matchedCP = true
+				}
+				if !matchedCP {
+					continue
+				}
+			}
+			id := strings.TrimSpace(fmt.Sprint(row["id"]))
+			s.maskRecord(ctx, entity, row)
+			var num string
+			if v, ok := row["Номер"]; ok && v != nil {
+				num = strings.TrimSpace(fmt.Sprint(v))
+			}
+			return id, num, true
+		}
+		if len(rows) < pageSize {
+			break
 		}
 	}
 	return "", "", false
+}
+
+func safeOCRError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *llm.APIError
+	if errors.As(err, &apiErr) {
+		return fmt.Sprintf("ошибка внешнего сервиса (%s, HTTP %d)", apiErr.Provider, apiErr.StatusCode)
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Sprintf("ошибка сетевого подключения при обращении к сервису OCR (%s)", urlErr.Op)
+	}
+	return llm.SafeErr(err)
+}
+
+func hasCustomOCREndpointParams(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.FormValue("ocr_base_url")) != "" ||
+		strings.TrimSpace(r.FormValue("analysis_base_url")) != "" ||
+		strings.TrimSpace(r.FormValue("ocr_api_key")) != "" ||
+		strings.TrimSpace(r.FormValue("analysis_api_key")) != "" ||
+		strings.TrimSpace(r.FormValue("ocr_provider")) != "" ||
+		strings.TrimSpace(r.FormValue("analysis_provider")) != "" {
+		return true
+	}
+	ocrMode := strings.ToLower(strings.TrimSpace(r.FormValue("ocr_mode")))
+	anMode := strings.ToLower(strings.TrimSpace(r.FormValue("analysis_mode")))
+	return ocrMode == "api" || ocrMode == "local" || anMode == "api" || anMode == "local"
+}
+
+var ocrBlockedIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+func isPublicOCRAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	for _, p := range ocrBlockedIPPrefixes {
+		if p.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
+// validateOCRAdminURL защищает от небезопасных схем и cloud metadata SSRF при настройке URL администратором,
+// сохраняя возможность подключения к локальному серверу (127.0.0.1 / localhost).
+func validateOCRAdminURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil {
+		return fmt.Errorf("некорректный URL сервиса OCR")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("допускаются только схемы http и https")
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "metadata.google.internal" || host == "metadata" || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("запрещённый metadata-хост %q", host)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || ip == netip.MustParseAddr("168.63.129.16") {
+			return fmt.Errorf("запрещённый link-local/metadata IP-адрес %s", ip)
+		}
+	}
+	return nil
+}
+
+// validateOCRBaseURL проверяет пользовательский URL сервиса OCR на защиту от SSRF:
+// разрешены только http/https и публично маршрутизируемые адреса.
+func validateOCRBaseURL(ctx context.Context, raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil {
+		return fmt.Errorf("некорректный URL сервиса OCR")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("допускаются только схемы http и https")
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		host == "metadata.google.internal" || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("запрещённый внутренний хост %q", host)
+	}
+	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+		host = strings.TrimSuffix(strings.ToLower(ascii), ".")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !isPublicOCRAddr(ip) {
+			return fmt.Errorf("запрещённый непубличный IP-адрес %s", ip)
+		}
+		return nil
+	}
+	resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(resolved) == 0 {
+		return fmt.Errorf("не удалось разрешить хост %q", host)
+	}
+	for _, r := range resolved {
+		if addr, ok := netip.AddrFromSlice(r.IP); !ok || !isPublicOCRAddr(addr) {
+			return fmt.Errorf("хост %q указывает на внутренний IP-адрес", host)
+		}
+	}
+	return nil
 }

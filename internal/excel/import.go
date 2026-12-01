@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -25,8 +26,9 @@ const (
 )
 
 var (
-	errImportLimit = i18nerr.New("Excel: превышен предел импорта (32 МиБ, 10000 строк, 256 колонок, 1000000 ячеек)")
-	errImportXML   = i18nerr.New("Excel: повреждённая структура книги")
+	errImportLimit   = i18nerr.New("Excel: превышен предел импорта (32 МиБ, 10000 строк, 256 колонок, 1000000 ячеек)")
+	errImportXML     = i18nerr.New("Excel: повреждённая структура книги")
+	reCommaThousands = regexp.MustCompile(`^-?\d{1,3}(,\d{3})+(\.\d+)?$`)
 )
 
 // ImportRows reads the first worksheet as formatted text, including its header.
@@ -101,10 +103,19 @@ func readImportRows(f *excelize.File, sheetName string) (out [][]string, err err
 		}
 	}()
 	width, lastNonEmpty := 0, 0
+	hasCommaGrouped := false
 	for rows.Next() {
 		cells, err := rows.Columns()
 		if err != nil {
 			return nil, err
+		}
+		if !hasCommaGrouped {
+			for _, cell := range cells {
+				if reCommaThousands.MatchString(strings.TrimSpace(cell)) {
+					hasCommaGrouped = true
+					break
+				}
+			}
 		}
 		width = max(width, len(cells))
 		count := len(out) + 1
@@ -120,6 +131,43 @@ func readImportRows(f *excelize.File, sheetName string) (out [][]string, err err
 		return nil, err
 	}
 	out = out[:lastNonEmpty] // Preserve GetRows' omission of trailing empty rows.
+	if hasCommaGrouped {
+		if rawRows, rawErr := f.Rows(sheetName); rawErr == nil {
+			for ri := 0; rawRows.Next() && ri < len(out); ri++ {
+				rcells, rerr := rawRows.Columns(excelize.Options{RawCellValue: true})
+				if rerr != nil {
+					break
+				}
+				for ci, val := range out[ri] {
+					trimmed := strings.TrimSpace(val)
+					if !reCommaThousands.MatchString(trimmed) || ci >= len(rcells) {
+						continue
+					}
+					raw := strings.TrimSpace(rcells[ci])
+					if raw == "" || strings.Contains(raw, ",") {
+						continue
+					}
+					rf, perr := strconv.ParseFloat(raw, 64)
+					if perr != nil {
+						continue
+					}
+					stripped := strings.ReplaceAll(trimmed, ",", "")
+					ff, ferr := strconv.ParseFloat(stripped, 64)
+					if ferr != nil {
+						continue
+					}
+					diff := rf - ff
+					if diff < 0 {
+						diff = -diff
+					}
+					if diff <= 1e-6 {
+						out[ri][ci] = stripped
+					}
+				}
+			}
+			_ = rawRows.Close()
+		}
+	}
 	for i, row := range out {
 		if len(row) < width {
 			cells := make([]string, width)

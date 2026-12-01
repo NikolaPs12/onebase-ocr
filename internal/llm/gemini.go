@@ -69,7 +69,8 @@ func completeGemini(ctx context.Context, hc *http.Client, rm ResolvedModel, req 
 
 	var out struct {
 		Candidates []struct {
-			Content struct {
+			FinishReason string `json:"finishReason"`
+			Content      struct {
 				Parts []struct {
 					Text string `json:"text"`
 				} `json:"parts"`
@@ -84,7 +85,9 @@ func completeGemini(ctx context.Context, hc *http.Client, rm ResolvedModel, req 
 		return ChatResponse{}, fmt.Errorf("gemini: разбор ответа: %w", err)
 	}
 	var sb strings.Builder
+	var finishReason string
 	if len(out.Candidates) > 0 {
+		finishReason = out.Candidates[0].FinishReason
 		for _, p := range out.Candidates[0].Content.Parts {
 			sb.WriteString(p.Text)
 		}
@@ -92,6 +95,8 @@ func completeGemini(ctx context.Context, hc *http.Client, rm ResolvedModel, req 
 	return ChatResponse{
 		Text:         sb.String(),
 		Model:        rm.Model.Name,
+		FinishReason: finishReason,
+		Truncated:    strings.EqualFold(strings.TrimSpace(finishReason), "MAX_TOKENS"),
 		InputTokens:  out.UsageMetadata.PromptTokenCount,
 		OutputTokens: out.UsageMetadata.CandidatesTokenCount,
 	}, nil

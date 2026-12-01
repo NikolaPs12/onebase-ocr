@@ -121,6 +121,8 @@ type QualityMeta struct {
 	Confidence      float64            `json:"confidence,omitempty"`
 	FieldConfidence map[string]float64 `json:"field_confidence,omitempty"`
 	RawNotes        string             `json:"raw_notes,omitempty"`
+	InputTokens     int                `json:"input_tokens,omitempty"`
+	OutputTokens    int                `json:"output_tokens,omitempty"`
 	Verify          *VerifyMeta        `json:"verify,omitempty"`
 }
 

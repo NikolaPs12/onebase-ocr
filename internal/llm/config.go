@@ -106,8 +106,9 @@ type Config struct {
 
 // Дефолты, применяемые когда в конфиге не задано иное.
 const (
-	DefaultTimeoutSec = 60
-	DefaultMaxTokens  = 4096
+	DefaultTimeoutSec   = 60
+	DefaultMaxTokens    = 8192
+	DefaultDocMaxTokens = 16384
 
 	// TaskAnalysis — профиль по умолчанию для большинства текстовых задач.
 	TaskAnalysis = "анализ"

@@ -51,12 +51,19 @@ func (a *Assistant) Ask(req interpreter.AIRequest) (string, error) {
 	runner := llm.New(cfg, a.logf)
 
 	parts := []llm.Part{llm.TextPart(req.Prompt)}
-	if req.ImageB64 != "" {
+	if len(req.Images) > 0 {
+		for _, img := range req.Images {
+			if img.ImageB64 != "" {
+				parts = append(parts, llm.ImagePart(img.ImageB64, img.MimeType))
+			}
+		}
+	} else if req.ImageB64 != "" {
 		parts = append(parts, llm.ImagePart(req.ImageB64, req.MimeType))
 	}
 	chatReq := llm.ChatRequest{
 		System:      req.System,
 		Temperature: req.Temperature,
+		MaxTokens:   req.MaxTokens,
 		JSON:        req.JSON,
 		Messages:    []llm.Message{{Role: llm.RoleUser, Parts: parts}},
 	}

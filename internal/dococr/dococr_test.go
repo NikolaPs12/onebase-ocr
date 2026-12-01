@@ -596,7 +596,10 @@ func TestRecognizeBytes_VerifyWithOCR_ImprovesAndPreventsRegression(t *testing.T
 							"date": "2026-05-01",
 							"seller": {"name": "ООО Тест", "inn": "7707083893"},
 							"totals": {"amount_without_vat": "1000.00", "vat_amount": "0", "total_with_vat": "1000.00"}
-						}
+						},
+						"items": [
+							{"line_no": 1, "name": "Услуга", "quantity": "1", "price": "1000.00", "vat_rate": "Без НДС", "amount_without_vat": "1000.00", "vat_amount": "0", "amount_with_vat": "1000.00"}
+						]
 					}`,
 				}, nil
 			},
