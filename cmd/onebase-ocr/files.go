@@ -85,6 +85,10 @@ func fileExists(path string) bool {
 // reserveUniqueOutputPair выбирает свободные имена <stem>[_N].xlsx (и .json при
 // необходимости) и атомарно резервирует их через O_EXCL, исключая гонки.
 func reserveUniqueOutputPair(mu *sync.Mutex, dir, stem string, needJSON bool) (xlsxPath, jsonPath string, err error) {
+	return reserveUniquePairWithExt(mu, dir, stem, ".xlsx", ".json", needJSON)
+}
+
+func reserveUniquePairWithExt(mu *sync.Mutex, dir, stem, primaryExt, jsonExt string, needJSON bool) (primaryPath, jsonPath string, err error) {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -93,8 +97,8 @@ func reserveUniqueOutputPair(mu *sync.Mutex, dir, stem string, needJSON bool) (x
 		if i > 0 {
 			name = fmt.Sprintf("%s_%d", stem, i)
 		}
-		xCand := filepath.Join(dir, name+".xlsx")
-		jCand := filepath.Join(dir, name+".json")
+		xCand := filepath.Join(dir, name+primaryExt)
+		jCand := filepath.Join(dir, name+jsonExt)
 
 		if fileExists(xCand) || (needJSON && fileExists(jCand)) {
 			continue

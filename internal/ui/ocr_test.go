@@ -7,7 +7,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -113,12 +112,16 @@ func TestOCRRecognizeAndExportExcel(t *testing.T) {
 	require.Len(t, batch.Documents, 1)
 	require.Equal(t, "СЧ-99", batch.Documents[0].Header.Number)
 	require.Equal(t, dococr.StatusOK, batch.Documents[0].ValidationStatus)
-	require.NotEmpty(t, batch.SavedJSONPath)
-	require.NotEmpty(t, batch.SavedXLSXPath)
-	_, err = os.Stat(batch.SavedJSONPath)
-	require.NoError(t, err)
-	_, err = os.Stat(batch.SavedXLSXPath)
-	require.NoError(t, err)
+	require.NotEmpty(t, batch.SavedJSONFile)
+	require.NotEmpty(t, batch.SavedXLSXFile)
+	require.False(t, strings.ContainsAny(batch.SavedJSONFile, `/\`))
+	require.False(t, strings.ContainsAny(batch.SavedXLSXFile, `/\`))
+
+	dlReq := httptest.NewRequest(http.MethodGet, "/ui/ocr/archive/"+batch.SavedJSONFile, nil)
+	dlRR := httptest.NewRecorder()
+	s.ocrDownloadArchive(dlRR, dlReq)
+	require.Equal(t, http.StatusOK, dlRR.Code)
+	require.Contains(t, dlRR.Body.String(), "СЧ-99")
 
 	// 2. JSON BatchResult → /ui/ocr/export (.xlsx)
 	expReq := httptest.NewRequest(http.MethodPost, "/ui/ocr/export", bytes.NewReader(rr.Body.Bytes()))
@@ -165,7 +168,7 @@ func TestBuildOCRConfigFromRequest_LocalAndAPI(t *testing.T) {
 	require.Len(t, cfg.Endpoints, 2)
 	require.Equal(t, llm.KindCompatible, cfg.Endpoints[0].Kind)
 	require.Equal(t, "http://127.0.0.1:1234/v1", cfg.Endpoints[0].BaseURL)
-	require.Equal(t, "glm-ocr", cfg.Profiles[0].Models[0])
+	require.Equal(t, "paddleocr-vl-1.6", cfg.Profiles[0].Models[0])
 	require.Equal(t, "qwen/qwen3-4b-2507", cfg.Profiles[1].Models[0])
 
 	// 2. Через API без ключа -> ошибка
@@ -199,7 +202,7 @@ func TestBuildOCRConfigFromRequest_LocalAndAPI(t *testing.T) {
 	require.True(t, custom)
 	require.True(t, algo)
 	require.Len(t, cfgAlgo.Endpoints, 1)
-	require.Equal(t, "glm-ocr", cfgAlgo.Profiles[0].Models[0])
+	require.Equal(t, "paddleocr-vl-1.6", cfgAlgo.Profiles[0].Models[0])
 }
 
 func TestSuggestDocumentEntityAlgo(t *testing.T) {

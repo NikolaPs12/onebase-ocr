@@ -53,27 +53,32 @@ func WriteExcel(w io.Writer, res *BatchResult) error {
 }
 
 type excelStyles struct {
-	header      int
-	text        int
-	textCode    int
-	textErr     int
-	textWarn    int
-	date        int
-	dateErr     int
-	money       int
-	moneyErr    int
-	moneyWarn   int
-	qty         int
-	qtyErr      int
-	intCell     int
-	totalLabel  int
-	totalMoney  int
-	totalInt    int
-	statusOK    int
-	statusWarn  int
-	statusErr   int
-	rowErr      int
-	rowWarn     int
+	header        int
+	text          int
+	textCode      int
+	textErr       int
+	textWarn      int
+	date          int
+	dateErr       int
+	money         int
+	moneyErr      int
+	moneyWarn     int
+	moneyComputed int
+	qty           int
+	qtyErr        int
+	qtyWarn       int
+	qtyComputed   int
+	missing       int
+	missingErr    int
+	intCell       int
+	totalLabel    int
+	totalMoney    int
+	totalInt      int
+	statusOK      int
+	statusWarn    int
+	statusErr     int
+	rowErr        int
+	rowWarn       int
 }
 
 func newExcelStyles(f *excelize.File) excelStyles {
@@ -91,6 +96,7 @@ func newExcelStyles(f *excelize.File) excelStyles {
 
 	errFill := excelize.Fill{Type: "pattern", Color: []string{"FDE8E8"}, Pattern: 1}
 	warnFill := excelize.Fill{Type: "pattern", Color: []string{"FEF3C7"}, Pattern: 1}
+	computedFill := excelize.Fill{Type: "pattern", Color: []string{"EFF6FF"}, Pattern: 1}
 	okFill := excelize.Fill{Type: "pattern", Color: []string{"DCFCE7"}, Pattern: 1}
 	totalFill := excelize.Fill{Type: "pattern", Color: []string{"F1F5F9"}, Pattern: 1}
 
@@ -160,6 +166,13 @@ func newExcelStyles(f *excelize.File) excelStyles {
 			Alignment:    &excelize.Alignment{Horizontal: "right", Vertical: "top"},
 			Border:       thinBorders,
 		}),
+		moneyComputed: mk(&excelize.Style{
+			CustomNumFmt: &moneyFmt,
+			Fill:         computedFill,
+			Font:         &excelize.Font{Color: "1D4ED8", Italic: true},
+			Alignment:    &excelize.Alignment{Horizontal: "right", Vertical: "top"},
+			Border:       thinBorders,
+		}),
 		qty: mk(&excelize.Style{
 			CustomNumFmt: &qtyFmt,
 			Alignment:    &excelize.Alignment{Horizontal: "right", Vertical: "top"},
@@ -170,6 +183,34 @@ func newExcelStyles(f *excelize.File) excelStyles {
 			Fill:         errFill,
 			Font:         &excelize.Font{Color: "991B1B"},
 			Alignment:    &excelize.Alignment{Horizontal: "right", Vertical: "top"},
+			Border:       thinBorders,
+		}),
+		qtyWarn: mk(&excelize.Style{
+			CustomNumFmt: &qtyFmt,
+			Fill:         warnFill,
+			Font:         &excelize.Font{Color: "92400E"},
+			Alignment:    &excelize.Alignment{Horizontal: "right", Vertical: "top"},
+			Border:       thinBorders,
+		}),
+		qtyComputed: mk(&excelize.Style{
+			CustomNumFmt: &qtyFmt,
+			Fill:         computedFill,
+			Font:         &excelize.Font{Color: "1D4ED8", Italic: true},
+			Alignment:    &excelize.Alignment{Horizontal: "right", Vertical: "top"},
+			Border:       thinBorders,
+		}),
+		missing: mk(&excelize.Style{
+			CustomNumFmt: &textFmt,
+			Fill:         warnFill,
+			Font:         &excelize.Font{Color: "92400E", Italic: true},
+			Alignment:    &excelize.Alignment{Horizontal: "center", Vertical: "top"},
+			Border:       thinBorders,
+		}),
+		missingErr: mk(&excelize.Style{
+			CustomNumFmt: &textFmt,
+			Fill:         errFill,
+			Font:         &excelize.Font{Color: "991B1B", Bold: true},
+			Alignment:    &excelize.Alignment{Horizontal: "center", Vertical: "top"},
 			Border:       thinBorders,
 		}),
 		intCell: mk(&excelize.Style{
@@ -308,6 +349,61 @@ func (s *sheetWriter) setDecimal(col, row int, d decimal.Decimal, styleID int) {
 	s.trackWidth(col-1, d.StringFixed(2))
 }
 
+func (s *sheetWriter) addComment(col, row int, text string) {
+	if s.err != nil || strings.TrimSpace(text) == "" {
+		return
+	}
+	cell, err := excelize.CoordinatesToCellName(col, row)
+	if err != nil {
+		s.err = err
+		return
+	}
+	if err := s.f.AddComment(s.name, excelize.Comment{
+		Cell:      cell,
+		Author:    "OneBase OCR",
+		Paragraph: []excelize.RichTextRun{{Text: text}},
+		Width:     220,
+		Height:    48,
+	}); err != nil {
+		s.err = err
+	}
+}
+
+func (s *sheetWriter) setNumberWithOrigin(
+	col, row int,
+	d decimal.Decimal,
+	origin ValueOrigin,
+	fieldLabel string,
+	sev WarningSeverity,
+	normalStyle, warnStyle, errStyle, computedStyle int,
+	st excelStyles,
+) {
+	if origin == OriginMissing {
+		missStyle := st.missing
+		if sev == SeverityError {
+			missStyle = st.missingErr
+		}
+		s.setCell(col, row, "Не распознано", missStyle)
+		s.addComment(col, row, fmt.Sprintf("Поле «%s» не распознано в документе", fieldLabel))
+		return
+	}
+	styleID := normalStyle
+	switch sev {
+	case SeverityError:
+		styleID = errStyle
+	case SeverityWarn:
+		styleID = warnStyle
+	default:
+		if origin == OriginComputed && computedStyle > 0 {
+			styleID = computedStyle
+		}
+	}
+	s.setDecimal(col, row, d, styleID)
+	if origin == OriginComputed {
+		s.addComment(col, row, fmt.Sprintf("Вычислено автоматически (%s)", fieldLabel))
+	}
+}
+
 func (s *sheetWriter) setRowHeight(row int, h float64) {
 	if s.err != nil {
 		return
@@ -414,6 +510,7 @@ func fillRegistrySheet(f *excelize.File, st excelStyles, res *BatchResult) error
 		"№", "Файл", "Режим", "Страниц", "Тип документа", "Номер", "Дата",
 		"Продавец", "ИНН продавца", "Покупатель", "ИНН покупателя", "Валюта",
 		"Сумма без НДС", "Сумма НДС", "Всего с НДС", "Позиций", "Статус сверки", "Замечаний", "Перепроверка OCR",
+		"Примечание по числам",
 	}
 	sw := newSheetWriter(f, sheetRegistry, cols, st.header)
 
@@ -433,14 +530,17 @@ func fillRegistrySheet(f *excelize.File, st excelStyles, res *BatchResult) error
 		sw.setCell(9, row, doc.Header.Seller.INN, pickCodeStyle(doc, "header.seller.inn", st))
 		sw.setCell(10, row, doc.Header.Buyer.Name, st.text)
 		sw.setCell(11, row, doc.Header.Buyer.INN, pickCodeStyle(doc, "header.buyer.inn", st))
-		sw.setCell(12, row, doc.Header.Currency, st.text)
-		sw.setDecimal(13, row, doc.Header.Totals.AmountWithoutVAT, pickMoneyStyle(doc, "header.totals.amount_without_vat", st))
-		sw.setDecimal(14, row, doc.Header.Totals.VATAmount, pickMoneyStyle(doc, "header.totals.vat_amount", st))
-		sw.setDecimal(15, row, doc.Header.Totals.TotalWithVAT, pickMoneyStyle(doc, "header.totals.total_with_vat", st))
+		curVal, curStyle, curComment := pickCurrencyCell(doc, st)
+		sw.setCell(12, row, curVal, curStyle)
+		sw.addComment(12, row, curComment)
+		sw.setNumberWithOrigin(13, row, doc.Header.Totals.AmountWithoutVAT, doc.Header.Totals.Origin(FieldAmountWithoutVAT), "Сумма без НДС", fieldSeverity(doc, "header.totals.amount_without_vat"), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
+		sw.setNumberWithOrigin(14, row, doc.Header.Totals.VATAmount, doc.Header.Totals.Origin(FieldVATAmount), "Сумма НДС", fieldSeverity(doc, "header.totals.vat_amount"), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
+		sw.setNumberWithOrigin(15, row, doc.Header.Totals.TotalWithVAT, doc.Header.Totals.Origin(FieldTotalWithVAT), "Всего с НДС", fieldSeverity(doc, "header.totals.total_with_vat"), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
 		sw.setCell(16, row, len(doc.Items), st.intCell)
 		sw.setCell(17, row, statusLabel(doc.ValidationStatus), statusStyle(doc.ValidationStatus, st))
 		sw.setCell(18, row, len(doc.Warnings), st.intCell)
 		sw.setCell(19, row, verifyLabel(doc.Quality.Verify), st.text)
+		sw.setCell(20, row, formatTotalsOriginNote(doc.Header.Totals), st.text)
 		sw.setRowHeight(row, 20)
 	}
 
@@ -465,7 +565,8 @@ func fillHeadersSheet(f *excelize.File, st excelStyles, res *BatchResult) error 
 		"Файл", "Тип документа", "Номер", "Дата", "Валюта", "Основание / Договор", "Назначение платежа",
 		"Продавец", "ИНН продавца", "КПП продавца", "ОГРН продавца", "БИК продавца", "Счёт продавца",
 		"Покупатель", "ИНН покупателя", "КПП покупателя", "ОГРН покупателя", "БИК покупателя", "Счёт покупателя",
-		"Сумма без НДС", "Сумма НДС", "Всего с НДС", "Статус сверки",
+		"Сумма без НДС", "Сумма НДС", "Всего с НДС", "Статус сверки", "Примечание по числам",
+		"Подразделение", "МОЛ", "Телефон", "Сдал / Выдал", "Документ-основание",
 	}
 	sw := newSheetWriter(f, sheetHeaders, cols, st.header)
 
@@ -479,7 +580,9 @@ func fillHeadersSheet(f *excelize.File, st excelStyles, res *BatchResult) error 
 		sw.setCell(2, row, string(h.DocType), st.text)
 		sw.setCell(3, row, h.Number, st.textCode)
 		sw.setDateOrText(4, row, h.Date, pickDateStyle(doc, "header.date", st), pickTextStyle(doc, "header.date", st))
-		sw.setCell(5, row, h.Currency, st.text)
+		curVal, curStyle, curComment := pickCurrencyCell(doc, st)
+		sw.setCell(5, row, curVal, curStyle)
+		sw.addComment(5, row, curComment)
 		sw.setCell(6, row, h.Contract, st.text)
 		sw.setCell(7, row, h.PaymentPurpose, st.text)
 
@@ -497,10 +600,16 @@ func fillHeadersSheet(f *excelize.File, st excelStyles, res *BatchResult) error 
 		sw.setCell(18, row, h.Buyer.BIK, pickCodeStyle(doc, "header.buyer.bik", st))
 		sw.setCell(19, row, h.Buyer.Account, st.textCode)
 
-		sw.setDecimal(20, row, h.Totals.AmountWithoutVAT, pickMoneyStyle(doc, "header.totals.amount_without_vat", st))
-		sw.setDecimal(21, row, h.Totals.VATAmount, pickMoneyStyle(doc, "header.totals.vat_amount", st))
-		sw.setDecimal(22, row, h.Totals.TotalWithVAT, pickMoneyStyle(doc, "header.totals.total_with_vat", st))
+		sw.setNumberWithOrigin(20, row, h.Totals.AmountWithoutVAT, h.Totals.Origin(FieldAmountWithoutVAT), "Сумма без НДС", fieldSeverity(doc, "header.totals.amount_without_vat"), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
+		sw.setNumberWithOrigin(21, row, h.Totals.VATAmount, h.Totals.Origin(FieldVATAmount), "Сумма НДС", fieldSeverity(doc, "header.totals.vat_amount"), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
+		sw.setNumberWithOrigin(22, row, h.Totals.TotalWithVAT, h.Totals.Origin(FieldTotalWithVAT), "Всего с НДС", fieldSeverity(doc, "header.totals.total_with_vat"), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
 		sw.setCell(23, row, statusLabel(doc.ValidationStatus), statusStyle(doc.ValidationStatus, st))
+		sw.setCell(24, row, formatTotalsOriginNote(h.Totals), st.text)
+		sw.setCell(25, row, h.Department, st.text)
+		sw.setCell(26, row, h.MOL, st.text)
+		sw.setCell(27, row, h.Phone, st.textCode)
+		sw.setCell(28, row, h.IssuedBy, st.text)
+		sw.setCell(29, row, h.BaseDocument, st.text)
 		sw.setRowHeight(row, 20)
 	}
 
@@ -512,7 +621,7 @@ func fillItemsSheet(f *excelize.File, st excelStyles, res *BatchResult) error {
 	cols := []string{
 		"Файл", "Тип документа", "Номер документа", "Дата", "Продавец", "ИНН продавца",
 		"№ стр.", "Наименование", "Артикул / Код", "Ед. изм.",
-		"Количество", "Цена", "Ставка НДС", "Сумма без НДС", "Сумма НДС", "Сумма с НДС", "Замечания",
+		"Количество", "Цена", "Ставка НДС", "Сумма без НДС", "Сумма НДС", "Сумма с НДС", "Замечания", "Происхождение чисел",
 	}
 	sw := newSheetWriter(f, sheetItems, cols, st.header)
 
@@ -521,19 +630,14 @@ func fillItemsSheet(f *excelize.File, st excelStyles, res *BatchResult) error {
 		if doc == nil {
 			continue
 		}
-		for _, it := range doc.Items {
+		for itemIdx, it := range doc.Items {
 			rowSev := maxSeverity(it.Warnings)
 			textSt := st.text
-			moneySt := st.money
-			qtySt := st.qty
 			switch rowSev {
 			case SeverityError:
 				textSt = st.rowErr
-				moneySt = st.moneyErr
-				qtySt = st.qtyErr
 			case SeverityWarn:
 				textSt = st.rowWarn
-				moneySt = st.moneyWarn
 			}
 
 			sw.setCell(1, row, doc.Quality.SourceFile, st.text)
@@ -547,13 +651,14 @@ func fillItemsSheet(f *excelize.File, st excelStyles, res *BatchResult) error {
 			sw.setCell(8, row, it.Name, textSt)
 			sw.setCell(9, row, it.Article, st.textCode)
 			sw.setCell(10, row, it.Unit, st.text)
-			sw.setDecimal(11, row, it.Quantity, qtySt)
-			sw.setDecimal(12, row, it.Price, moneySt)
+			sw.setNumberWithOrigin(11, row, it.Quantity, it.Origin(FieldQuantity), "Количество", itemFieldSeverity(it.Warnings, itemIdx, FieldQuantity, rowSev), st.qty, st.qtyWarn, st.qtyErr, st.qtyComputed, st)
+			sw.setNumberWithOrigin(12, row, it.Price, it.Origin(FieldPrice), "Цена", itemFieldSeverity(it.Warnings, itemIdx, FieldPrice, rowSev), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
 			sw.setCell(13, row, it.VATRate, st.text)
-			sw.setDecimal(14, row, it.AmountWithoutVAT, moneySt)
-			sw.setDecimal(15, row, it.VATAmount, moneySt)
-			sw.setDecimal(16, row, it.AmountWithVAT, moneySt)
+			sw.setNumberWithOrigin(14, row, it.AmountWithoutVAT, it.Origin(FieldAmountWithoutVAT), "Сумма без НДС", itemFieldSeverity(it.Warnings, itemIdx, FieldAmountWithoutVAT, rowSev), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
+			sw.setNumberWithOrigin(15, row, it.VATAmount, it.Origin(FieldVATAmount), "Сумма НДС", itemFieldSeverity(it.Warnings, itemIdx, FieldVATAmount, rowSev), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
+			sw.setNumberWithOrigin(16, row, it.AmountWithVAT, it.Origin(FieldAmountWithVAT), "Сумма с НДС", itemFieldSeverity(it.Warnings, itemIdx, FieldAmountWithVAT, rowSev), st.money, st.moneyWarn, st.moneyErr, st.moneyComputed, st)
 			sw.setCell(17, row, joinWarnings(it.Warnings), textSt)
+			sw.setCell(18, row, formatItemOriginNote(it), st.text)
 			sw.setRowHeight(row, 20)
 			row++
 		}
@@ -592,33 +697,125 @@ func fillWarningsSheet(f *excelize.File, st excelStyles, res *BatchResult) error
 		row++
 	}
 
+	writeWarnRow := func(doc *Document, w Warning) {
+		rowSt := st.text
+		switch w.Severity {
+		case SeverityError:
+			rowSt = st.rowErr
+		case SeverityWarn:
+			rowSt = st.rowWarn
+		}
+		sw.setCell(1, row, doc.Quality.SourceFile, rowSt)
+		sw.setCell(2, row, string(doc.Header.DocType), rowSt)
+		sw.setCell(3, row, doc.Header.Number, rowSt)
+		sw.setCell(4, row, string(w.Severity), rowSt)
+		sw.setCell(5, row, w.Code, rowSt)
+		sw.setCell(6, row, w.Field, rowSt)
+		if w.Row > 0 {
+			sw.setCell(7, row, w.Row, st.intCell)
+		} else {
+			sw.setCell(7, row, "", rowSt)
+		}
+		sw.setCell(8, row, w.Message, rowSt)
+		sw.setRowHeight(row, 20)
+		row++
+	}
+
+	writeDocWarnings := func(doc *Document) {
+		seenMissingFields := make(map[string]bool)
+		hasMissingCurrency := false
+		for _, w := range doc.Warnings {
+			if w.Code == "MISSING_REQUIRED_NUMBER" && w.Field != "" {
+				seenMissingFields[w.Field] = true
+			}
+			if w.Code == "MISSING_CURRENCY" {
+				hasMissingCurrency = true
+			}
+			writeWarnRow(doc, w)
+		}
+		if (doc.Quality.Profile == ProfileMD || doc.Quality.Profile == ProfileAuto) && isUnknownCurrency(doc.Header.Currency) && !hasMissingCurrency {
+			writeWarnRow(doc, Warning{
+				Severity: SeverityWarn,
+				Code:     "MISSING_CURRENCY",
+				Field:    "header.currency",
+				Row:      0,
+				Message:  "Не определена валюта документа — требуется ручная проверка",
+			})
+		}
+		// Если ExportExcel вызван напрямую до Validate, всё равно фиксируем пропущенные обязательные числовые поля.
+		if doc.Header.Totals.Origin(FieldTotalWithVAT) == OriginMissing && !seenMissingFields["header.totals.total_with_vat"] {
+			writeWarnRow(doc, Warning{
+				Severity: SeverityWarn,
+				Code:     "MISSING_REQUIRED_NUMBER",
+				Field:    "header.totals.total_with_vat",
+				Row:      0,
+				Message:  "Не распознана итоговая сумма документа «Всего с НДС»",
+			})
+		}
+		for i, it := range doc.Items {
+			r := i + 1
+			if it.Origin(FieldQuantity) == OriginMissing {
+				fld := fmt.Sprintf("items[%d].quantity", i)
+				if !seenMissingFields[fld] {
+					writeWarnRow(doc, Warning{
+						Severity: SeverityWarn,
+						Code:     "MISSING_REQUIRED_NUMBER",
+						Field:    fld,
+						Row:      r,
+						Message:  fmt.Sprintf("Строка %d: не распознано обязательное числовое поле «Количество»", r),
+					})
+				}
+			}
+			if it.Origin(FieldPrice) == OriginMissing {
+				fld := fmt.Sprintf("items[%d].price", i)
+				if !seenMissingFields[fld] {
+					writeWarnRow(doc, Warning{
+						Severity: SeverityWarn,
+						Code:     "MISSING_REQUIRED_NUMBER",
+						Field:    fld,
+						Row:      r,
+						Message:  fmt.Sprintf("Строка %d: не распознано обязательное числовое поле «Цена»", r),
+					})
+				}
+			}
+			if it.Origin(FieldAmountWithVAT) == OriginMissing && it.Origin(FieldAmountWithoutVAT) == OriginMissing {
+				fld := fmt.Sprintf("items[%d].amount_with_vat", i)
+				if !seenMissingFields[fld] {
+					writeWarnRow(doc, Warning{
+						Severity: SeverityWarn,
+						Code:     "MISSING_REQUIRED_NUMBER",
+						Field:    fld,
+						Row:      r,
+						Message:  fmt.Sprintf("Строка %d: не распознана итоговая сумма строки (отсутствуют «Сумма с НДС» и «Сумма без НДС»)", r),
+					})
+				}
+			}
+		}
+	}
+
 	for _, doc := range res.Documents {
 		if doc == nil {
 			continue
 		}
-		for _, w := range doc.Warnings {
-			rowSt := st.text
-			switch w.Severity {
-			case SeverityError:
-				rowSt = st.rowErr
-			case SeverityWarn:
-				rowSt = st.rowWarn
-			}
-			sw.setCell(1, row, doc.Quality.SourceFile, rowSt)
-			sw.setCell(2, row, string(doc.Header.DocType), rowSt)
-			sw.setCell(3, row, doc.Header.Number, rowSt)
-			sw.setCell(4, row, string(w.Severity), rowSt)
-			sw.setCell(5, row, w.Code, rowSt)
-			sw.setCell(6, row, w.Field, rowSt)
-			if w.Row > 0 {
-				sw.setCell(7, row, w.Row, st.intCell)
-			} else {
-				sw.setCell(7, row, "", rowSt)
-			}
-			sw.setCell(8, row, w.Message, rowSt)
-			sw.setRowHeight(row, 20)
-			row++
+		writeDocWarnings(doc)
+	}
+
+	for _, rej := range res.Rejected {
+		if rej.Document == nil {
+			continue
 		}
+		reason := strings.TrimSpace(rej.Reason)
+		if reason == "" {
+			reason = fmt.Sprintf("Отклонён строгой проверкой (%s)", statusLabel(rej.Document.ValidationStatus))
+		}
+		writeWarnRow(rej.Document, Warning{
+			Severity: SeverityError,
+			Code:     "STRICT_REJECTED",
+			Field:    "validation_status",
+			Row:      0,
+			Message:  reason,
+		})
+		writeDocWarnings(rej.Document)
 	}
 
 	sw.applyColWidths()
@@ -693,12 +890,84 @@ func maxSeverity(warnings []Warning) WarningSeverity {
 	return best
 }
 
+func itemFieldSeverity(warnings []Warning, itemIdx int, field string, rowSev WarningSeverity) WarningSeverity {
+	target := fmt.Sprintf("items[%d].%s", itemIdx, field)
+	itemPrefix := fmt.Sprintf("items[%d]", itemIdx)
+	var best WarningSeverity
+	for _, w := range warnings {
+		matched := w.Field == target || w.Field == itemPrefix ||
+			(w.Field == itemPrefix+".amount" && (field == FieldAmountWithoutVAT || field == FieldAmountWithVAT))
+		if !matched {
+			continue
+		}
+		if w.Severity == SeverityError {
+			return SeverityError
+		}
+		if w.Severity == SeverityWarn {
+			best = SeverityWarn
+		}
+	}
+	if best != "" {
+		return best
+	}
+	if rowSev == SeverityError {
+		return SeverityError
+	}
+	return ""
+}
+
+type originFieldSpec struct {
+	key   string
+	label string
+}
+
+func formatOriginsNote(origins map[string]ValueOrigin, specs []originFieldSpec) string {
+	if len(origins) == 0 {
+		return ""
+	}
+	var computed, missing []string
+	for _, sp := range specs {
+		switch origins[sp.key] {
+		case OriginComputed:
+			computed = append(computed, sp.label)
+		case OriginMissing:
+			missing = append(missing, sp.label)
+		}
+	}
+	var parts []string
+	if len(computed) > 0 {
+		parts = append(parts, "Вычислено: "+strings.Join(computed, ", "))
+	}
+	if len(missing) > 0 {
+		parts = append(parts, "Не распознано: "+strings.Join(missing, ", "))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatTotalsOriginNote(t Totals) string {
+	return formatOriginsNote(t.FieldOrigins, []originFieldSpec{
+		{FieldAmountWithoutVAT, "Сумма без НДС"},
+		{FieldVATAmount, "Сумма НДС"},
+		{FieldTotalWithVAT, "Всего с НДС"},
+	})
+}
+
+func formatItemOriginNote(it LineItem) string {
+	return formatOriginsNote(it.FieldOrigins, []originFieldSpec{
+		{FieldQuantity, "Количество"},
+		{FieldPrice, "Цена"},
+		{FieldAmountWithoutVAT, "Сумма без НДС"},
+		{FieldVATAmount, "Сумма НДС"},
+		{FieldAmountWithVAT, "Сумма с НДС"},
+	})
+}
+
 func statusLabel(s ValidationStatus) string {
 	switch s {
 	case StatusOK:
 		return "ОК"
 	case StatusWarnings:
-		return "Предупреждения"
+		return "Требует проверки"
 	case StatusErrors:
 		return "Ошибки сверки"
 	default:
@@ -744,4 +1013,14 @@ func verifyLabel(v *VerifyMeta) string {
 		return fmt.Sprintf("Исправлено по тексту: %d", v.RepairedFields)
 	}
 	return "Подтверждено"
+}
+
+func pickCurrencyCell(doc *Document, st excelStyles) (val string, styleID int, comment string) {
+	if doc != nil && isUnknownCurrency(doc.Header.Currency) {
+		return "Не определена", st.missing, "Валюта документа не определена"
+	}
+	if doc == nil {
+		return "", st.text, ""
+	}
+	return doc.Header.Currency, st.text, ""
 }

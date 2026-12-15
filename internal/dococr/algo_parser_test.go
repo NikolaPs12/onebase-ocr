@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"strings"
 	"testing"
 
 	"github.com/ivantit66/onebase/internal/llm"
@@ -589,5 +590,91 @@ func TestRecognizer_OCRQualityModes(t *testing.T) {
 		require.Equal(t, "7707083893", doc.Header.Seller.INN)
 		require.Equal(t, "500100732259", doc.Header.Buyer.INN)
 		require.Equal(t, "120", doc.Items[0].AmountWithVAT.String())
+	})
+}
+
+func TestAlgoParser_FieldOrigins_ParsedComputedAndMissing(t *testing.T) {
+	t.Run("computed_totals_and_excel_marker", func(t *testing.T) {
+		raw := `Счет на оплату № 88 от 05.09.2026
+Поставщик: ООО Альфа, ИНН 7707083893
+Покупатель: ООО Бета, ИНН 500100732259
+| № | Наименование | Ед. | Кол-во | Цена | Сумма |
+| 1 | Сервер | шт | 2 | 15000.00 | 30000.00 |`
+
+		doc := ParseDocumentText("no_totals.txt", raw)
+		Validate(doc)
+
+		require.Equal(t, StatusOK, doc.ValidationStatus, "warnings: %+v", doc.Warnings)
+		require.Len(t, doc.Items, 1)
+		require.Equal(t, OriginParsed, doc.Items[0].Origin(FieldQuantity))
+		require.Equal(t, OriginParsed, doc.Items[0].Origin(FieldPrice))
+		require.Equal(t, OriginParsed, doc.Items[0].Origin(FieldAmountWithVAT))
+		require.Equal(t, OriginComputed, doc.Items[0].Origin(FieldAmountWithoutVAT))
+
+		require.Equal(t, "30000", doc.Header.Totals.TotalWithVAT.String())
+		require.Equal(t, OriginComputed, doc.Header.Totals.Origin(FieldTotalWithVAT))
+		require.Equal(t, OriginComputed, doc.Header.Totals.Origin(FieldAmountWithoutVAT))
+		require.Equal(t, OriginMissing, doc.Header.Totals.Origin(FieldVATAmount))
+
+		xlsxBytes, err := ExportDocumentExcel(doc)
+		require.NoError(t, err)
+		f, err := excelize.OpenReader(bytes.NewReader(xlsxBytes))
+		require.NoError(t, err)
+		defer func() { _ = f.Close() }()
+
+		regNote, err := f.GetCellValue(sheetRegistry, "T2")
+		require.NoError(t, err)
+		require.Contains(t, regNote, "Вычислено")
+	})
+
+	t.Run("missing_table_numbers_trigger_needs_review", func(t *testing.T) {
+		raw := `УПД № 99 от 06.09.2026
+Продавец: ООО Альфа, ИНН 7707083893
+Покупатель: ООО Бета, ИНН 500100732259
+| № | Наименование | Ед. | Кол-во | Цена | Сумма |
+| 1 | Деталь | шт | — | - | 1000.00 |`
+
+		doc := ParseDocumentText("incomplete.txt", raw)
+		Validate(doc)
+
+		require.Equal(t, StatusWarnings, doc.ValidationStatus)
+		require.Equal(t, OriginMissing, doc.Items[0].Origin(FieldQuantity))
+		require.Equal(t, OriginMissing, doc.Items[0].Origin(FieldPrice))
+		require.Equal(t, OriginParsed, doc.Items[0].Origin(FieldAmountWithVAT))
+
+		var hasQtyWarn, hasPriceWarn bool
+		for _, w := range doc.Warnings {
+			if w.Code == "MISSING_REQUIRED_NUMBER" && w.Field == "items[0].quantity" {
+				hasQtyWarn = true
+			}
+			if w.Code == "MISSING_REQUIRED_NUMBER" && w.Field == "items[0].price" {
+				hasPriceWarn = true
+			}
+		}
+		require.True(t, hasQtyWarn)
+		require.True(t, hasPriceWarn)
+	})
+
+	t.Run("explicit_zero_vs_dash_in_table", func(t *testing.T) {
+		raw := `УПД № 101 от 07.09.2026
+Продавец: ООО Альфа, ИНН 7707083893
+Покупатель: ООО Бета, ИНН 500100732259
+<table>
+<tr><th>№</th><th>Наименование</th><th>Ед.</th><th>Кол-во</th><th>Цена</th><th>Сумма без НДС</th><th>Сумма НДС</th><th>Сумма с НДС</th></tr>
+<tr><td>1</td><td>Товар с нулевым НДС</td><td>шт</td><td>1</td><td>1000.00</td><td>1000.00</td><td>0.00</td><td>1000.00</td></tr>
+<tr><td>2</td><td>Товар с прочерком НДС</td><td>шт</td><td>1</td><td>500.00</td><td>500.00</td><td>—</td><td>500.00</td></tr>
+</table>
+Итого: 1500.00`
+
+		doc := ParseDocumentText("zero_vs_dash.html", raw)
+		Validate(doc)
+
+		require.Equal(t, StatusOK, doc.ValidationStatus, "warnings: %+v", doc.Warnings)
+		require.Len(t, doc.Items, 2)
+		require.True(t, doc.Items[0].VATAmount.IsZero())
+		require.Equal(t, OriginParsed, doc.Items[0].Origin(FieldVATAmount))
+		require.True(t, doc.Items[1].VATAmount.IsZero())
+		require.Equal(t, OriginMissing, doc.Items[1].Origin(FieldVATAmount))
+		require.False(t, strings.Contains(doc.Items[0].Name, "—"))
 	})
 }

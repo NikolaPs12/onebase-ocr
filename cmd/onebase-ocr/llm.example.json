@@ -23,20 +23,26 @@
       "max_tokens": 4096
     },
     {
-      "name": "glm-ocr",
+      "name": "paddleocr-vl-1.6",
       "endpoint": "lmstudio",
       "vision": true,
+      "max_tokens": 4096
+    },
+    {
+      "name": "lfm3-1.7b-looped",
+      "endpoint": "lfm3",
+      "vision": false,
       "max_tokens": 4096
     }
   ],
   "profiles": [
     {
       "task": "документы",
-      "models": ["gpt-4o-mini", "glm-ocr"]
+      "models": ["paddleocr-vl-1.6", "gpt-4o-mini"]
     },
     {
       "task": "анализ",
-      "models": ["gpt-4o-mini"]
+      "models": ["lfm3-1.7b-looped", "gpt-4o-mini"]
     }
   ],
   "default_profile": "документы"

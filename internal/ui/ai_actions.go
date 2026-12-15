@@ -538,11 +538,15 @@ func (s *Server) aiActionRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) executeAIDraft(w http.ResponseWriter, r *http.Request, kind metadata.Kind, entityName string, fieldsIn map[string]any, tpIn map[string][]map[string]any) {
+	status, body := s.executeAIDraftResult(r, kind, entityName, fieldsIn, tpIn)
+	writeJSON(w, status, body)
+}
+
+func (s *Server) executeAIDraftResult(r *http.Request, kind metadata.Kind, entityName string, fieldsIn map[string]any, tpIn map[string][]map[string]any) (int, map[string]any) {
 	ctx := r.Context()
 	entity, action, err := s.aiNormalizeCreate(ctx, kind, entityName, fieldsIn, tpIn)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"error": err.Error()})
-		return
+		return http.StatusOK, map[string]any{"error": err.Error()}
 	}
 
 	// Значения по умолчанию и ПриСозданииНового (план 153) — той же
@@ -563,14 +567,12 @@ func (s *Server) executeAIDraft(w http.ResponseWriter, r *http.Request, kind met
 		TablePartRows: action.TPRows,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"error": "Ошибка создания: " + err.Error()})
-		return
+		return http.StatusOK, map[string]any{"error": "Ошибка создания: " + err.Error()}
 	}
 	if newRes.DSLError != "" {
 		// Как в REST: хук отказал — объекта не будет. Молча записать документ,
 		// который конфигурация не смогла проинициализировать, хуже отказа.
-		writeJSON(w, http.StatusOK, map[string]any{"error": "Создание отклонено: " + newRes.DSLError})
-		return
+		return http.StatusOK, map[string]any{"error": "Создание отклонено: " + newRes.DSLError}
 	}
 	obj := newRes.Object
 	var rowAccessErr error
@@ -592,15 +594,12 @@ func (s *Server) executeAIDraft(w http.ResponseWriter, r *http.Request, kind met
 	})
 	if err != nil {
 		if errors.Is(err, errCreateRowAccessDenied) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": rowAccessErr.Error()})
-			return
+			return http.StatusForbidden, map[string]any{"error": rowAccessErr.Error()}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"error": "Ошибка записи: " + err.Error()})
-		return
+		return http.StatusOK, map[string]any{"error": "Ошибка записи: " + err.Error()}
 	}
 	if result.DSLError != "" {
-		writeJSON(w, http.StatusOK, map[string]any{"error": "Запись отклонена: " + result.DSLError})
-		return
+		return http.StatusOK, map[string]any{"error": "Запись отклонена: " + result.DSLError}
 	}
 
 	// Журнал ИИ (план 54): факт создания объекта через ассистента.
@@ -614,12 +613,12 @@ func (s *Server) executeAIDraft(w http.ResponseWriter, r *http.Request, kind met
 	if readable, ok := s.aiRefDisplay(ctx, entity, obj.ID); ok {
 		display = readable
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	return http.StatusOK, map[string]any{
 		"ok":      true,
 		"id":      obj.ID.String(),
 		"подпись": entity.DisplayName("") + " " + display,
 		"url":     "/ui/_ref-open/" + url.PathEscape(entity.Name) + "/" + obj.ID.String(),
-	})
+	}
 }
 
 // aiTypedValue переводит нормализованное JSON-значение в типизированное для

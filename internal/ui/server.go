@@ -18,6 +18,7 @@ import (
 	"github.com/ivantit66/onebase/internal/i18n/i18nerr"
 	"github.com/ivantit66/onebase/internal/incident"
 	"github.com/ivantit66/onebase/internal/jobqueue"
+	"github.com/ivantit66/onebase/internal/llm"
 	"github.com/ivantit66/onebase/internal/mailer"
 	"github.com/ivantit66/onebase/internal/metrics"
 	"github.com/ivantit66/onebase/internal/realtime"
@@ -124,6 +125,8 @@ type Server struct {
 	ops                  *operationLimiter
 	exportJobsMu         sync.Mutex
 	exportJobs           *exportJobStore
+	ocrJobsMu            sync.Mutex
+	ocrJobs              map[string]*ocrAsyncJob
 	closeOnce            sync.Once
 	lifecycleMu          sync.Mutex
 	backgroundCtx        context.Context
@@ -263,6 +266,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		if jobs != nil {
 			jobs.Close()
 		}
+		_ = llm.ShutdownLocalModels(ctx)
 	})
 	return waitErr
 }
@@ -653,7 +657,11 @@ func (s *Server) Mount(r chi.Router) {
 	// OCR первичных бухгалтерских документов (сканы/PDF → JSON / Excel / черновик).
 	r.Get("/ui/ocr", s.ocrPage)
 	r.Get("/ui/ocr/local-models", s.ocrLocalModels)
+	r.Post("/ui/ocr/local-models/control", s.ocrLocalModelsControl)
 	r.Post("/ui/ocr/recognize", s.ocrRecognize)
+	r.Post("/ui/ocr/jobs", s.ocrStartJob)
+	r.Get("/ui/ocr/jobs/{id}", s.ocrJobStatus)
+	r.Get("/ui/ocr/archive/{file}", s.ocrDownloadArchive)
 	r.Post("/ui/ocr/export", s.ocrExportExcel)
 	r.Post("/ui/ocr/draft", s.ocrCreateDraft)
 }

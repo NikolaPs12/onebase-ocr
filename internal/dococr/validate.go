@@ -3,6 +3,7 @@ package dococr
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,12 +20,29 @@ var (
 	bikRe = regexp.MustCompile(`^04\d{7}$`)
 )
 
-// Validate выполняет бухгалтерскую, арифметическую и реквизитную сверку документа.
+// Validate выполняет бухгалтерскую, арифметическую и реквизитную сверку документа
+// с учётом профиля из doc.Quality.Profile (или автоопределения для документов РМ).
 // При расхождениях не возвращает ошибку, а заполняет Warnings и ValidationStatus.
 func Validate(doc *Document) {
 	if doc == nil {
 		return
 	}
+	ValidateWithProfile(doc, doc.Quality.Profile)
+}
+
+// ValidateWithProfile выполняет сверку документа по правилам указанного профиля ("ru", "md", "auto").
+func ValidateWithProfile(doc *Document, profile string) {
+	if doc == nil {
+		return
+	}
+	if strings.TrimSpace(profile) != "" && doc.Quality.Profile == "" {
+		doc.Quality.Profile = normalizeProfileOrDefault(profile)
+	}
+	partyProfile := resolveEffectivePartyProfile(doc, profile)
+	strictCurrencyProfile := strings.EqualFold(strings.TrimSpace(profile), ProfileMD) ||
+		strings.EqualFold(strings.TrimSpace(profile), ProfileAuto) ||
+		strings.EqualFold(strings.TrimSpace(doc.Quality.Profile), ProfileMD) ||
+		strings.EqualFold(strings.TrimSpace(doc.Quality.Profile), ProfileAuto)
 
 	// Сбрасываем старые расчётные предупреждения перед повторной проверкой,
 	// сохраняя предупреждения от модели и системные предупреждения этапа OCR/парсинга.
@@ -32,6 +50,7 @@ func Validate(doc *Document) {
 	for _, w := range doc.Warnings {
 		if strings.HasPrefix(w.Code, "MODEL_") || w.Code == "" ||
 			w.Code == "PDF_PAGES_TRUNCATED" || w.Code == "LLM_OUTPUT_TRUNCATED" ||
+			w.Code == "PDF_PAGES_UNPROCESSED" || w.Code == "MIXED_PDF_SCANNED_PAGES_SKIPPED" ||
 			strings.HasPrefix(w.Code, "PARSE_") {
 			if w.Code == "" {
 				w.Code = "MODEL_NOTE"
@@ -40,6 +59,14 @@ func Validate(doc *Document) {
 		}
 	}
 	doc.Warnings = preservedWarnings
+	for i := range doc.Items {
+		doc.Items[i].Warnings = nil
+	}
+	for _, w := range preservedWarnings {
+		if w.Row > 0 && w.Row <= len(doc.Items) {
+			doc.Items[w.Row-1].Warnings = append(doc.Items[w.Row-1].Warnings, w)
+		}
+	}
 
 	addWarn := func(sev WarningSeverity, code, field string, row int, msg string) {
 		w := Warning{
@@ -70,12 +97,16 @@ func Validate(doc *Document) {
 		addWarn(SeverityError, "INVALID_DATE", "header.date", 0, fmt.Sprintf("Некорректный год даты документа %q (допустимый диапазон 1995..2100)", doc.Header.Date))
 	}
 
-	// 2. Реквизиты продавца и покупателя.
-	if doc.Header.Seller.Name == "" {
+	// 2. Реквизиты продавца и покупателя + проверка валюты.
+	if strictCurrencyProfile && isUnknownCurrency(doc.Header.Currency) {
+		addWarn(SeverityWarn, "MISSING_CURRENCY", "header.currency", 0, "Не определена валюта документа — требуется ручная проверка")
+	}
+	if doc.Header.Seller.Name == "" && doc.Header.DocType != DocTypeRequisition {
 		addWarn(SeverityWarn, "MISSING_SELLER", "header.seller.name", 0, "Не распознано наименование продавца/поставщика")
 	}
-	validateParty("header.seller", "продавец", doc.Header.Seller, addWarn)
-	validateParty("header.buyer", "покупатель", doc.Header.Buyer, addWarn)
+	pmrContext := hasPMRFiscalContext(doc, "")
+	validatePartyWithContext("header.seller", "продавец", doc.Header.Seller, partyProfile, pmrContext, addWarn)
+	validatePartyWithContext("header.buyer", "покупатель", doc.Header.Buyer, partyProfile, pmrContext, addWarn)
 
 	// 3. Строки табличной части и подсчёт сумм.
 	if len(doc.Items) == 0 && (requiresLineItems(doc.Header.DocType) || doc.Header.Totals.TotalWithVAT.IsPositive()) {
@@ -89,18 +120,47 @@ func Validate(doc *Document) {
 
 	for i := range doc.Items {
 		it := &doc.Items[i]
-		it.Warnings = nil
 		row := i + 1
 
 		if strings.TrimSpace(it.Name) == "" {
 			addWarn(SeverityWarn, "EMPTY_ITEM_NAME", fmt.Sprintf("items[%d].name", i), row, fmt.Sprintf("Строка %d: пустое наименование товара/услуги", row))
 		}
 
+		if it.Origin(FieldQuantity) == OriginMissing {
+			addWarn(
+				SeverityWarn,
+				"MISSING_REQUIRED_NUMBER",
+				fmt.Sprintf("items[%d].quantity", i),
+				row,
+				fmt.Sprintf("Строка %d: не распознано обязательное числовое поле «Количество»", row),
+			)
+		}
+		if it.Origin(FieldPrice) == OriginMissing {
+			addWarn(
+				SeverityWarn,
+				"MISSING_REQUIRED_NUMBER",
+				fmt.Sprintf("items[%d].price", i),
+				row,
+				fmt.Sprintf("Строка %d: не распознано обязательное числовое поле «Цена»", row),
+			)
+		}
+		if it.Origin(FieldAmountWithVAT) == OriginMissing && it.Origin(FieldAmountWithoutVAT) == OriginMissing {
+			addWarn(
+				SeverityWarn,
+				"MISSING_REQUIRED_NUMBER",
+				fmt.Sprintf("items[%d].amount_with_vat", i),
+				row,
+				fmt.Sprintf("Строка %d: не распознана итоговая сумма строки (отсутствуют «Сумма с НДС» и «Сумма без НДС»)", row),
+			)
+		}
+
 		// Проверка Количество * Цена.
-		if it.Quantity.IsPositive() && it.Price.IsPositive() {
+		qtyKnown := it.Quantity.IsPositive() || it.Origin(FieldQuantity) == OriginParsed
+		priceKnown := it.Price.IsPositive() || it.Origin(FieldPrice) == OriginParsed
+		if qtyKnown && priceKnown {
 			calc := it.Quantity.Mul(it.Price).Round(2)
-			hasNoVAT := it.AmountWithoutVAT.IsPositive()
-			hasWithVAT := it.AmountWithVAT.IsPositive()
+			hasNoVAT := it.AmountWithoutVAT.IsPositive() || it.Origin(FieldAmountWithoutVAT) == OriginParsed
+			hasWithVAT := it.AmountWithVAT.IsPositive() || it.Origin(FieldAmountWithVAT) == OriginParsed
 
 			if hasNoVAT && hasWithVAT {
 				diffNoVAT := calc.Sub(it.AmountWithoutVAT).Abs()
@@ -143,7 +203,9 @@ func Validate(doc *Document) {
 
 		// Проверка СуммаБезНДС + НДС == СуммаСНДС (только если заполнена сумма без НДС,
 		// чтобы в простых счетах без колонки «Без НДС» и со строкой «В том числе НДС» не было ложной ошибки).
-		if it.AmountWithVAT.IsPositive() && it.AmountWithoutVAT.IsPositive() {
+		withVATKnown := it.AmountWithVAT.IsPositive() || it.Origin(FieldAmountWithVAT) == OriginParsed
+		noVATKnown := it.AmountWithoutVAT.IsPositive() || it.Origin(FieldAmountWithoutVAT) == OriginParsed
+		if withVATKnown && noVATKnown {
 			expectedWithVAT := it.AmountWithoutVAT.Add(it.VATAmount)
 			if expectedWithVAT.Sub(it.AmountWithVAT).Abs().GreaterThan(pennyTol) {
 				addWarn(
@@ -158,8 +220,8 @@ func Validate(doc *Document) {
 			}
 		}
 
-		// Проверка ставки НДС.
-		if ratePct, isNoVAT, ok := parseVATRate(it.VATRate); ok {
+		// Проверка ставки НДС (включая 5%, 7%, 22% и расчётные ставки 5/105, 7/107, 10/110, 20/120, 22/122).
+		if ratePct, isNoVAT, isFrac, denom, ok := parseVATRateDetailed(it.VATRate); ok {
 			hasExplicitVATRate = true
 			if isNoVAT || ratePct.IsZero() {
 				if it.VATAmount.Abs().GreaterThan(pennyTol) {
@@ -170,6 +232,32 @@ func Validate(doc *Document) {
 						row,
 						fmt.Sprintf("Строка %d: указана ставка %q, но сумма НДС = %s", row, it.VATRate, it.VATAmount.StringFixed(2)),
 					)
+				}
+			} else if isFrac && denom.IsPositive() {
+				if it.AmountWithVAT.IsPositive() {
+					expectedVAT := it.AmountWithVAT.Mul(ratePct).Div(denom).Round(2)
+					if expectedVAT.Sub(it.VATAmount).Abs().GreaterThan(vatTol) {
+						addWarn(
+							SeverityWarn,
+							"LINE_VAT_MISMATCH",
+							fmt.Sprintf("items[%d].vat_amount", i),
+							row,
+							fmt.Sprintf("Строка %d: расчётный НДС %s от %s = %s, в документе %s",
+								row, it.VATRate, it.AmountWithVAT.StringFixed(2), expectedVAT.StringFixed(2), it.VATAmount.StringFixed(2)),
+						)
+					}
+				} else if it.AmountWithoutVAT.IsPositive() {
+					expectedVAT := it.AmountWithoutVAT.Mul(ratePct).Div(hundred).Round(2)
+					if expectedVAT.Sub(it.VATAmount).Abs().GreaterThan(vatTol) {
+						addWarn(
+							SeverityWarn,
+							"LINE_VAT_MISMATCH",
+							fmt.Sprintf("items[%d].vat_amount", i),
+							row,
+							fmt.Sprintf("Строка %d: расчётный НДС %s от базы %s = %s, в документе %s",
+								row, it.VATRate, it.AmountWithoutVAT.StringFixed(2), expectedVAT.StringFixed(2), it.VATAmount.StringFixed(2)),
+						)
+					}
 				}
 			} else if it.AmountWithoutVAT.IsPositive() {
 				expectedVAT := it.AmountWithoutVAT.Mul(ratePct).Div(hundred).Round(2)
@@ -196,9 +284,20 @@ func Validate(doc *Document) {
 		sumWithVAT = sumWithVAT.Add(it.AmountWithVAT)
 	}
 
-	// 4. Проверка арифметики итогов в шапке.
+	// 4. Проверка обязательности и арифметики итогов в шапке.
 	t := doc.Header.Totals
-	if t.TotalWithVAT.IsPositive() && t.AmountWithoutVAT.IsPositive() {
+	if t.Origin(FieldTotalWithVAT) == OriginMissing {
+		addWarn(
+			SeverityWarn,
+			"MISSING_REQUIRED_NUMBER",
+			"header.totals.total_with_vat",
+			0,
+			"Не распознана итоговая сумма документа «Всего с НДС»",
+		)
+	}
+	totalKnown := t.TotalWithVAT.IsPositive() || t.Origin(FieldTotalWithVAT) == OriginParsed || t.Origin(FieldTotalWithVAT) == OriginComputed
+	noVATTotalKnown := t.AmountWithoutVAT.IsPositive() || t.Origin(FieldAmountWithoutVAT) == OriginParsed || t.Origin(FieldAmountWithoutVAT) == OriginComputed
+	if totalKnown && noVATTotalKnown {
 		expectedTotal := t.AmountWithoutVAT.Add(t.VATAmount)
 		if expectedTotal.Sub(t.TotalWithVAT).Abs().GreaterThan(pennyTol) {
 			addWarn(
@@ -215,7 +314,7 @@ func Validate(doc *Document) {
 
 	// 5. Сверка итогов шапки с суммой строк ТЧ.
 	if len(doc.Items) > 0 {
-		if t.AmountWithoutVAT.IsPositive() && sumNoVAT.IsPositive() {
+		if (t.AmountWithoutVAT.IsPositive() || t.Origin(FieldAmountWithoutVAT) == OriginParsed) && sumNoVAT.IsPositive() {
 			if t.AmountWithoutVAT.Sub(sumNoVAT).Abs().GreaterThan(pennyTol) {
 				addWarn(
 					SeverityError,
@@ -237,7 +336,7 @@ func Validate(doc *Document) {
 					sumVAT.StringFixed(2), t.VATAmount.StringFixed(2)),
 			)
 		}
-		if t.TotalWithVAT.IsPositive() && sumWithVAT.IsPositive() {
+		if (t.TotalWithVAT.IsPositive() || t.Origin(FieldTotalWithVAT) == OriginParsed) && sumWithVAT.IsPositive() {
 			if t.TotalWithVAT.Sub(sumWithVAT).Abs().GreaterThan(pennyTol) {
 				addWarn(
 					SeverityError,
@@ -262,14 +361,118 @@ func Validate(doc *Document) {
 				fmt.Sprintf("Низкая уверенность поля %s (%.0f%%)", field, conf*100))
 		}
 	}
+	if len(doc.Quality.FailedPages) > 0 || len(doc.Quality.SkippedPages) > 0 {
+		hasUnprocessedWarn := false
+		for _, w := range doc.Warnings {
+			if w.Code == "PDF_PAGES_UNPROCESSED" || w.Code == "MIXED_PDF_SCANNED_PAGES_SKIPPED" {
+				hasUnprocessedWarn = true
+				break
+			}
+		}
+		if !hasUnprocessedWarn {
+			unproc := mergeUniqueSortedInts(doc.Quality.FailedPages, doc.Quality.SkippedPages)
+			addWarn(SeverityWarn, "PDF_PAGES_UNPROCESSED", "quality.page_count", 0,
+				fmt.Sprintf("Часть страниц PDF не была распознана (страницы: %s) — требуется ручная проверка", formatIntList(unproc)))
+		}
+	}
 
 	// 7. Итоговый статус сверки.
 	doc.ValidationStatus = computeStatus(doc.Warnings)
 }
 
+func mergeUniqueSortedInts(groups ...[]int) []int {
+	seen := make(map[int]bool)
+	var out []int
+	for _, g := range groups {
+		for _, n := range g {
+			if n > 0 && !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+func formatIntList(nums []int) string {
+	if len(nums) == 0 {
+		return ""
+	}
+	parts := make([]string, len(nums))
+	for i, n := range nums {
+		parts[i] = strconv.Itoa(n)
+	}
+	return strings.Join(parts, ", ")
+}
+
 func validateParty(prefix, label string, p Counterparty, addWarn func(WarningSeverity, string, string, int, string)) {
+	validatePartyWithProfile(prefix, label, p, ProfileRU, addWarn)
+}
+
+func validatePartyWithProfile(prefix, label string, p Counterparty, profile string, addWarn func(WarningSeverity, string, string, int, string)) {
+	validatePartyWithContext(prefix, label, p, profile, false, addWarn)
+}
+
+func validatePartyWithContext(prefix, label string, p Counterparty, profile string, pmrContext bool, addWarn func(WarningSeverity, string, string, int, string)) {
+	innValidRUOrPMR := func(inn string) error {
+		err := ValidateINN(inn)
+		if err != nil && pmrContext && ValidatePMRFiscalCode(inn) == nil {
+			return nil
+		}
+		return err
+	}
+	switch profile {
+	case ProfileMD:
+		if p.INN != "" {
+			if err := ValidateIDNO(p.INN); err != nil {
+				if !pmrContext || ValidatePMRFiscalCode(p.INN) != nil {
+					addWarn(SeverityError, "INVALID_INN", prefix+".inn", 0, fmt.Sprintf("Некорректный IDNO / фискальный код (%s): %v", label, err))
+				}
+			}
+		}
+		if p.Account != "" {
+			if err := ValidateMDIBAN(p.Account); err != nil {
+				if !pmrContext || len(digitsOnly(p.Account)) < 16 {
+					addWarn(SeverityError, "INVALID_ACCOUNT", prefix+".account", 0, fmt.Sprintf("Некорректный IBAN (%s): %v", label, err))
+				}
+			}
+		}
+		if p.BIK != "" {
+			if err := ValidateBICSwift(p.BIK); err != nil {
+				if errRU := ValidateBIK(p.BIK); errRU != nil {
+					addWarn(SeverityError, "INVALID_BIK", prefix+".bik", 0, fmt.Sprintf("Некорректный BIC/SWIFT (%s): %v", label, err))
+				}
+			}
+		}
+		return
+
+	case ProfileAuto:
+		if p.INN != "" {
+			if innValidRUOrPMR(p.INN) != nil && ValidateIDNO(p.INN) != nil {
+				addWarn(SeverityError, "INVALID_INN", prefix+".inn", 0, fmt.Sprintf("Некорректный ИНН/IDNO (%s): %q", label, p.INN))
+			}
+		}
+		if p.KPP != "" {
+			if err := ValidateKPP(p.KPP); err != nil {
+				addWarn(SeverityError, "INVALID_KPP", prefix+".kpp", 0, fmt.Sprintf("Некорректный КПП (%s): %v", label, err))
+			}
+		}
+		if p.Account != "" && IsIBANFormat(p.Account) {
+			if err := ValidateIBANMod97(p.Account); err != nil {
+				addWarn(SeverityError, "INVALID_ACCOUNT", prefix+".account", 0, fmt.Sprintf("Некорректный IBAN (%s): %v", label, err))
+			}
+		}
+		if p.BIK != "" {
+			if ValidateBIK(p.BIK) != nil && ValidateBICSwift(p.BIK) != nil {
+				addWarn(SeverityError, "INVALID_BIK", prefix+".bik", 0, fmt.Sprintf("Некорректный БИК/BIC (%s): %q", label, p.BIK))
+			}
+		}
+		return
+	}
+
 	if p.INN != "" {
-		if err := ValidateINN(p.INN); err != nil {
+		if err := innValidRUOrPMR(p.INN); err != nil {
 			addWarn(SeverityError, "INVALID_INN", prefix+".inn", 0, fmt.Sprintf("Некорректный ИНН (%s): %v", label, err))
 		}
 	}
@@ -404,30 +607,44 @@ func ValidateOGRN(ogrn string) error {
 }
 
 func parseVATRate(raw string) (rate decimal.Decimal, isNoVAT bool, ok bool) {
+	r, noVAT, isFrac, _, parsedOK := parseVATRateDetailed(raw)
+	if !parsedOK || isFrac {
+		return decimal.Zero, false, false
+	}
+	return r, noVAT, true
+}
+
+func parseVATRateDetailed(raw string) (rate decimal.Decimal, isNoVAT bool, isFractional bool, denom decimal.Decimal, ok bool) {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
-		return decimal.Zero, false, false
+		return decimal.Zero, false, false, decimal.Zero, false
 	}
-	if strings.Contains(s, "без") || s == "-" || s == "—" {
-		return decimal.Zero, true, true
-	}
-	// Расчётные ставки вроде 20/120 или 10/110 — отдельная формула от суммы с НДС,
-	// для них не применяем умножение суммы без НДС на процент напрямую.
-	if strings.Contains(s, "/") {
-		return decimal.Zero, false, false
+	if strings.Contains(s, "без") || strings.Contains(s, "fără") || strings.Contains(s, "fara") ||
+		strings.Contains(s, "scutit") || strings.Contains(s, "neimpozabil") || s == "-" || s == "—" {
+		return decimal.Zero, true, false, decimal.Zero, true
 	}
 	s = strings.TrimSuffix(s, "%")
 	s = strings.TrimSpace(s)
+	if parts := strings.Split(s, "/"); len(parts) == 2 {
+		num, err1 := decimal.NewFromString(strings.TrimSpace(parts[0]))
+		den, err2 := decimal.NewFromString(strings.TrimSpace(parts[1]))
+		if err1 == nil && err2 == nil && num.IsPositive() && den.GreaterThan(num) {
+			return num, false, true, den, true
+		}
+		return decimal.Zero, false, false, decimal.Zero, false
+	}
 	d, err := decimal.NewFromString(s)
 	if err != nil {
-		return decimal.Zero, false, false
+		return decimal.Zero, false, false, decimal.Zero, false
 	}
-	return d, false, true
+	return d, false, false, decimal.NewFromInt(100), true
 }
 
 func requiresLineItems(dt DocType) bool {
 	switch dt {
-	case DocTypeUPD, DocTypeTORG12, DocTypeInvoiceVAT, DocTypeInvoice, DocTypeAct:
+	case DocTypeUPD, DocTypeTORG12, DocTypeInvoiceVAT, DocTypeFiscalInvoice,
+		DocTypeIncomingWaybill, DocTypeOutgoingWaybill, DocTypeRequisition,
+		DocTypeInvoice, DocTypeAct:
 		return true
 	default:
 		return false

@@ -26,8 +26,8 @@ import (
 	"github.com/ivantit66/onebase/internal/printform"
 )
 
-// MaxFileSize — лимит размера PDF (10 МБ). Защита от распухших/враждебных файлов.
-const MaxFileSize = 10 << 20
+// MaxFileSize — лимит размера PDF (25 МБ). Защита от распухших/враждебных файлов.
+const MaxFileSize = 25 << 20
 
 // importTimeout — таймаут на разбор одной страницы.
 const importTimeout = 10 * time.Second

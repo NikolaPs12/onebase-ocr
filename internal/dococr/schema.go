@@ -14,14 +14,25 @@ import (
 type DocType string
 
 const (
-	DocTypeUPD            DocType = "УПД"
-	DocTypeTORG12         DocType = "ТОРГ-12"
-	DocTypeInvoiceVAT     DocType = "СчетФактура"
-	DocTypeInvoice        DocType = "СчетНаОплату"
-	DocTypeAct            DocType = "Акт"
-	DocTypePaymentOrder   DocType = "ПлатежноеПоручение"
-	DocTypeCashReceipt    DocType = "КассовыйЧек"
-	DocTypeOther          DocType = "Прочий"
+	DocTypeUPD             DocType = "УПД"
+	DocTypeTORG12          DocType = "ТОРГ-12"
+	DocTypeInvoiceVAT      DocType = "СчетФактура"
+	DocTypeFiscalInvoice   DocType = "НалоговаяНакладная"
+	DocTypeIncomingWaybill DocType = "ПриходнаяНакладная"
+	DocTypeOutgoingWaybill DocType = "РасходнаяНакладная"
+	DocTypeRequisition     DocType = "НакладнаяТребование"
+	DocTypeInvoice         DocType = "СчетНаОплату"
+	DocTypeAct             DocType = "Акт"
+	DocTypePaymentOrder    DocType = "ПлатежноеПоручение"
+	DocTypeCashReceipt     DocType = "КассовыйЧек"
+	DocTypeOther           DocType = "Прочий"
+)
+
+// Региональные/учётные профили распознавания и сверки документов.
+const (
+	ProfileRU   = "ru"
+	ProfileMD   = "md"
+	ProfileAuto = "auto"
 )
 
 // WarningSeverity — уровень критичности замечания при сверке.
@@ -40,6 +51,28 @@ const (
 	StatusOK       ValidationStatus = "ok"
 	StatusWarnings ValidationStatus = "warnings"
 	StatusErrors   ValidationStatus = "errors"
+)
+
+// ValueOrigin — происхождение числового значения в распознанном документе.
+type ValueOrigin string
+
+const (
+	// OriginParsed — значение явно прочитано из оригинального документа или ответа OCR.
+	OriginParsed ValueOrigin = "parsed"
+	// OriginMissing — значение отсутствует, не указано (null/прочерк) или не распознано.
+	OriginMissing ValueOrigin = "missing"
+	// OriginComputed — значение восстановлено расчётом на основе других полей или строк.
+	OriginComputed ValueOrigin = "computed"
+)
+
+// Ключи числовых полей в карте FieldOrigins для Totals и LineItem.
+const (
+	FieldQuantity         = "quantity"
+	FieldPrice            = "price"
+	FieldAmountWithoutVAT = "amount_without_vat"
+	FieldVATAmount        = "vat_amount"
+	FieldAmountWithVAT    = "amount_with_vat"
+	FieldTotalWithVAT     = "total_with_vat"
 )
 
 // RecognitionMode — способ извлечения данных из исходного файла.
@@ -74,6 +107,11 @@ type Header struct {
 	Buyer          Counterparty `json:"buyer"`
 	Contract       string       `json:"contract,omitempty"`
 	PaymentPurpose string       `json:"payment_purpose,omitempty"`
+	Department     string       `json:"department,omitempty"`
+	MOL            string       `json:"mol,omitempty"`
+	Phone          string       `json:"phone,omitempty"`
+	IssuedBy       string       `json:"issued_by,omitempty"`
+	BaseDocument   string       `json:"base_document,omitempty"`
 	Totals         Totals       `json:"totals"`
 }
 
@@ -91,31 +129,75 @@ type Counterparty struct {
 
 // Totals — итоговые суммы документа.
 type Totals struct {
-	AmountWithoutVAT decimal.Decimal `json:"amount_without_vat"`
-	VATAmount        decimal.Decimal `json:"vat_amount"`
-	TotalWithVAT     decimal.Decimal `json:"total_with_vat"`
+	AmountWithoutVAT decimal.Decimal        `json:"amount_without_vat"`
+	VATAmount        decimal.Decimal        `json:"vat_amount"`
+	TotalWithVAT     decimal.Decimal        `json:"total_with_vat"`
+	IsPageSubtotal   bool                   `json:"is_page_subtotal,omitempty"`
+	FieldOrigins     map[string]ValueOrigin `json:"field_origins,omitempty"`
+}
+
+// Origin возвращает происхождение числового поля Totals ("" если метаданные не заданы).
+func (t Totals) Origin(field string) ValueOrigin {
+	if t.FieldOrigins == nil {
+		return ""
+	}
+	return t.FieldOrigins[field]
+}
+
+// SetOrigin устанавливает происхождение числового поля Totals.
+func (t *Totals) SetOrigin(field string, origin ValueOrigin) {
+	if t == nil || origin == "" {
+		return
+	}
+	if t.FieldOrigins == nil {
+		t.FieldOrigins = make(map[string]ValueOrigin, 3)
+	}
+	t.FieldOrigins[field] = origin
 }
 
 // LineItem — строка табличной части документа (товар, работа, услуга).
 type LineItem struct {
-	LineNo           int             `json:"line_no"`
-	Name             string          `json:"name"`
-	Article          string          `json:"article,omitempty"`
-	Unit             string          `json:"unit,omitempty"`
-	Quantity         decimal.Decimal `json:"quantity"`
-	Price            decimal.Decimal `json:"price"`
-	VATRate          string          `json:"vat_rate,omitempty"`
-	AmountWithoutVAT decimal.Decimal `json:"amount_without_vat"`
-	VATAmount        decimal.Decimal `json:"vat_amount"`
-	AmountWithVAT    decimal.Decimal `json:"amount_with_vat"`
-	Confidence       float64         `json:"confidence,omitempty"`
-	Warnings         []Warning       `json:"warnings,omitempty"`
+	LineNo           int                    `json:"line_no"`
+	Name             string                 `json:"name"`
+	Article          string                 `json:"article,omitempty"`
+	Unit             string                 `json:"unit,omitempty"`
+	Quantity         decimal.Decimal        `json:"quantity"`
+	Price            decimal.Decimal        `json:"price"`
+	VATRate          string                 `json:"vat_rate,omitempty"`
+	AmountWithoutVAT decimal.Decimal        `json:"amount_without_vat"`
+	VATAmount        decimal.Decimal        `json:"vat_amount"`
+	AmountWithVAT    decimal.Decimal        `json:"amount_with_vat"`
+	Confidence       float64                `json:"confidence,omitempty"`
+	SourcePage       int                    `json:"source_page,omitempty"`
+	PagePosition     int                    `json:"page_position,omitempty"`
+	Warnings         []Warning              `json:"warnings,omitempty"`
+	FieldOrigins     map[string]ValueOrigin `json:"field_origins,omitempty"`
+}
+
+// Origin возвращает происхождение числового поля LineItem ("" если метаданные не заданы).
+func (it LineItem) Origin(field string) ValueOrigin {
+	if it.FieldOrigins == nil {
+		return ""
+	}
+	return it.FieldOrigins[field]
+}
+
+// SetOrigin устанавливает происхождение числового поля LineItem.
+func (it *LineItem) SetOrigin(field string, origin ValueOrigin) {
+	if it == nil || origin == "" {
+		return
+	}
+	if it.FieldOrigins == nil {
+		it.FieldOrigins = make(map[string]ValueOrigin, 5)
+	}
+	it.FieldOrigins[field] = origin
 }
 
 // QualityMeta — метаданные качества и источника распознавания.
 type QualityMeta struct {
 	SourceFile      string             `json:"source_file"`
 	PageCount       int                `json:"page_count"`
+	Profile         string             `json:"profile,omitempty"`
 	Mode            RecognitionMode    `json:"mode"`
 	Model           string             `json:"model,omitempty"`
 	Confidence      float64            `json:"confidence,omitempty"`
@@ -123,6 +205,8 @@ type QualityMeta struct {
 	RawNotes        string             `json:"raw_notes,omitempty"`
 	InputTokens     int                `json:"input_tokens,omitempty"`
 	OutputTokens    int                `json:"output_tokens,omitempty"`
+	FailedPages     []int              `json:"failed_pages,omitempty"`
+	SkippedPages    []int              `json:"skipped_pages,omitempty"`
 	Verify          *VerifyMeta        `json:"verify,omitempty"`
 }
 
@@ -147,10 +231,18 @@ type Warning struct {
 	Message  string          `json:"message"`
 }
 
+// RejectedDocument — документ, отклонённый строгой проверкой перед импортом
+// (исключён из импортных листов Excel, но сохранён в диагностике).
+type RejectedDocument struct {
+	Document *Document `json:"document"`
+	Reason   string    `json:"reason,omitempty"`
+}
+
 // BatchResult — результат пакетного распознавания набора файлов или директории.
 type BatchResult struct {
-	Documents []*Document `json:"documents"`
-	Errors    []FileError `json:"errors,omitempty"`
+	Documents []*Document        `json:"documents"`
+	Errors    []FileError        `json:"errors,omitempty"`
+	Rejected  []RejectedDocument `json:"rejected,omitempty"`
 }
 
 // FileError — ошибка обработки конкретного файла в пакете (не прерывает весь пакет).

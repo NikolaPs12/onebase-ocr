@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -531,4 +535,345 @@ func TestProcessor_RecursiveExcludesOutputArchiveErrorSubdirs(t *testing.T) {
 	require.Equal(t, int32(1), calls.Load())
 	require.FileExists(t, filepath.Join(outDir, "new_doc.xlsx"))
 	require.FileExists(t, filepath.Join(archDir, "new_doc.png"))
+}
+
+// incompleteDocJSON содержит пропущенные числовые поля (статус «Требует проверки» / StatusWarnings).
+const incompleteDocJSON = `{
+	"header": {
+		"doc_type": "УПД",
+		"number": "WARN-1",
+		"date": "2026-05-16",
+		"currency": "RUB",
+		"seller": {"name": "ООО Ромашка", "inn": "7707083893"},
+		"buyer": {"name": "ИП Иванов И.И.", "inn": "500100732259"},
+		"totals": {"amount_without_vat": "1000.00", "vat_amount": "0", "total_with_vat": "1000.00"}
+	},
+	"items": [
+		{
+			"line_no": 1,
+			"name": "Бумага А4",
+			"unit": "пач",
+			"quantity": null,
+			"price": null,
+			"vat_rate": "Без НДС",
+			"amount_without_vat": "1000.00",
+			"vat_amount": "0",
+			"amount_with_vat": "1000.00"
+		}
+	],
+	"quality": {"confidence": 0.95}
+}`
+
+func TestProcessor_StrictMode_BatchAndPerFile_UnifiedApprovalAndDiagnostics(t *testing.T) {
+	runScenario := func(t *testing.T, mode string, badJSON string, expectWarningsCount, expectErrsCount int) {
+		t.Helper()
+		dir := t.TempDir()
+		inDir := filepath.Join(dir, "in")
+		outDir := filepath.Join(dir, "out")
+		archDir := filepath.Join(dir, "archive")
+		errDir := filepath.Join(dir, "errors")
+		require.NoError(t, os.MkdirAll(inDir, 0o750))
+
+		writeTestPNG(t, filepath.Join(inDir, "good.png"), 1)
+		writeTestPNG(t, filepath.Join(inDir, "incomplete.png"), 2)
+
+		mock := &mockDocLLM{
+			fn: func(_ context.Context, _ string, req llm.ChatRequest) (llm.ChatResponse, error) {
+				txt := req.Messages[0].Parts[0].Text
+				if strings.Contains(txt, "good.png") {
+					return llm.ChatResponse{Model: "mock-v", Text: validDocJSON}, nil
+				}
+				return llm.ChatResponse{Model: "mock-v", Text: badJSON}, nil
+			},
+		}
+
+		rc := ResolvedConfig{
+			Config: Config{
+				Paths: PathsConfig{
+					InputDir:   inDir,
+					OutputDir:  outDir,
+					ArchiveDir: archDir,
+					ErrorDir:   errDir,
+				},
+				Scan:   ScanConfig{Concurrency: 2},
+				Export: ExportConfig{Mode: mode, WriteJSON: true, Strict: true},
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		proc, err := NewProcessor(rc, mock, &stdout, &stderr, false)
+		require.NoError(t, err)
+		proc.now = func() time.Time { return time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC) }
+
+		summary, err := proc.RunOnce(context.Background(), context.Background())
+		require.NoError(t, err)
+		require.Equal(t, 2, summary.Found)
+		require.Equal(t, 2, summary.Processed)
+		require.Equal(t, 1, summary.OK)
+		require.Equal(t, expectWarningsCount, summary.Warnings)
+		require.Equal(t, expectErrsCount, summary.StatusErrs)
+		require.Equal(t, 1, summary.Rejected)
+		require.True(t, summary.HasErrors())
+
+		// Исходник корректной накладной в archive_dir, неполной — в error_dir.
+		require.FileExists(t, filepath.Join(archDir, "good.png"))
+		require.NoFileExists(t, filepath.Join(errDir, "good.png"))
+		require.FileExists(t, filepath.Join(errDir, "incomplete.png"))
+		require.NoFileExists(t, filepath.Join(archDir, "incomplete.png"))
+
+		if mode == modeBatch {
+			require.Len(t, summary.Outputs, 1)
+			wb, err := excelize.OpenFile(summary.Outputs[0])
+			require.NoError(t, err)
+			defer func() { _ = wb.Close() }()
+
+			// Импортные листы содержат ровно 1 документ (good.png).
+			regRows, err := wb.GetRows("Реестр документов")
+			require.NoError(t, err)
+			require.Len(t, regRows, 3) // шапка + 1 документ + ИТОГО
+			require.Equal(t, "good.png", regRows[1][1])
+
+			hdrRows, err := wb.GetRows("Реквизиты и шапка")
+			require.NoError(t, err)
+			require.Len(t, hdrRows, 2) // шапка + 1 документ
+			require.Equal(t, "good.png", hdrRows[1][0])
+
+			itemRows, err := wb.GetRows("Позиции")
+			require.NoError(t, err)
+			require.Len(t, itemRows, 3) // шапка + 1 позиция + ИТОГО
+			require.Equal(t, "good.png", itemRows[1][0])
+
+			// В листе «Ошибки и сверка» есть запись о причине отклонения incomplete.png.
+			warnRows, err := wb.GetRows("Ошибки и сверка")
+			require.NoError(t, err)
+			var foundRejected bool
+			for _, wr := range warnRows[1:] {
+				if len(wr) >= 8 && wr[0] == "incomplete.png" && wr[4] == "STRICT_REJECTED" && strings.Contains(wr[7], "отклонён") {
+					foundRejected = true
+				}
+			}
+			require.True(t, foundRejected, "expected STRICT_REJECTED diagnostic row in Ошибки и сверка, got %+v", warnRows)
+		} else {
+			// В per_file в output_dir выгружается ровно 1 импортный Excel только для корректной накладной.
+			require.Equal(t, []string{filepath.Join(outDir, "good.xlsx")}, summary.Outputs)
+			require.FileExists(t, filepath.Join(outDir, "good.xlsx"))
+			require.NoFileExists(t, filepath.Join(outDir, "incomplete.xlsx"))
+
+			// Диагностика по отклонённой накладной сохранена в error_dir с причиной отклонения.
+			diagPath := filepath.Join(errDir, "incomplete.diagnostic.xlsx")
+			require.Equal(t, []string{diagPath}, summary.DiagnosticOutputs)
+			require.FileExists(t, diagPath)
+			require.FileExists(t, filepath.Join(errDir, "incomplete.diagnostic.json"))
+
+			wb, err := excelize.OpenFile(diagPath)
+			require.NoError(t, err)
+			defer func() { _ = wb.Close() }()
+
+			regRows, err := wb.GetRows("Реестр документов")
+			require.NoError(t, err)
+			require.Len(t, regRows, 1) // только шапка, без отклонённого документа в импортных листах
+
+			warnRows, err := wb.GetRows("Ошибки и сверка")
+			require.NoError(t, err)
+			var foundRejected bool
+			for _, wr := range warnRows[1:] {
+				if len(wr) >= 8 && wr[0] == "incomplete.png" && wr[4] == "STRICT_REJECTED" && strings.Contains(wr[7], "Требует проверки") {
+					foundRejected = true
+				}
+			}
+			require.True(t, foundRejected, "expected STRICT_REJECTED diagnostic row, got %+v", warnRows)
+		}
+	}
+
+	t.Run("batch_strict_with_needs_review_doc", func(t *testing.T) {
+		runScenario(t, modeBatch, incompleteDocJSON, 1, 0)
+	})
+	t.Run("per_file_strict_with_needs_review_doc", func(t *testing.T) {
+		runScenario(t, modePerFile, incompleteDocJSON, 1, 0)
+	})
+	t.Run("batch_strict_with_errors_doc", func(t *testing.T) {
+		runScenario(t, modeBatch, badMathDocJSON, 0, 1)
+	})
+}
+
+func TestProcessor_BatchStrict_AllRejectedStillWritesDiagnosticsAndReturnsExitCode1(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "in")
+	outDir := filepath.Join(dir, "out")
+	archDir := filepath.Join(dir, "archive")
+	errDir := filepath.Join(dir, "errors")
+	require.NoError(t, os.MkdirAll(inDir, 0o750))
+	writeTestPNG(t, filepath.Join(inDir, "only_bad.png"), 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{"role": "assistant", "content": incompleteDocJSON},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	llmCfgPath := filepath.Join(dir, "llm.json")
+	require.NoError(t, os.WriteFile(llmCfgPath, []byte(`{
+		"enabled": true,
+		"endpoints": [{"name":"e","kind":"compatible","base_url":"`+srv.URL+`","api_key":"k"}],
+		"models": [{"name":"m","endpoint":"e","vision":true}],
+		"profiles": [{"task":"документы","models":["m"]}]
+	}`), 0o600))
+
+	cfgPath := filepath.Join(dir, "ocr-config.json")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`{
+		"paths": {"input_dir":"in","output_dir":"out","archive_dir":"archive","error_dir":"errors"},
+		"export": {"mode":"batch","strict":true},
+		"llm_config_file": "./llm.json"
+	}`), 0o600))
+
+	var stdout, stderr bytes.Buffer
+	code := runMain([]string{"--config", cfgPath, "--once", "--quiet", "--no-pause"}, &stdout, &stderr)
+	require.Equal(t, 1, code, "stderr=%s", stderr.String())
+
+	// Исходник перенесён в error_dir, в archive_dir пусто.
+	require.FileExists(t, filepath.Join(errDir, "only_bad.png"))
+	archEntries, err := os.ReadDir(archDir)
+	require.NoError(t, err)
+	require.Empty(t, archEntries)
+
+	// Сформирован диагностический сводный отчёт, в котором 0 документов на импорт и есть запись в «Ошибки и сверка».
+	outEntries, err := os.ReadDir(outDir)
+	require.NoError(t, err)
+	var xlsxPath string
+	for _, e := range outEntries {
+		if strings.HasSuffix(e.Name(), ".xlsx") {
+			xlsxPath = filepath.Join(outDir, e.Name())
+		}
+	}
+	require.NotEmpty(t, xlsxPath)
+
+	wb, err := excelize.OpenFile(xlsxPath)
+	require.NoError(t, err)
+	defer func() { _ = wb.Close() }()
+	hdrRows, err := wb.GetRows("Реквизиты и шапка")
+	require.NoError(t, err)
+	require.Len(t, hdrRows, 1) // 0 документов для импорта
+	warnRows, err := wb.GetRows("Ошибки и сверка")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(warnRows), 2)
+}
+
+func TestConfigProfile_JSONAndCLIOverrideAndRunner(t *testing.T) {
+	exeDir := t.TempDir()
+	inDir := filepath.Join(exeDir, "in")
+	outDir := filepath.Join(exeDir, "out")
+	archDir := filepath.Join(exeDir, "archive")
+	require.NoError(t, os.MkdirAll(inDir, 0o750))
+	writeTestPNG(t, filepath.Join(inDir, "md_invoice.png"), 1)
+
+	mdLLMReply := `{
+		"header": {
+			"doc_type": "Налоговая накладная",
+			"number": "MD-991",
+			"date": "2025-05-15",
+			"currency": "лей",
+			"seller": {
+				"name": "ООО \"Виноградник\"",
+				"inn": "1002600001234",
+				"account": "MD24AG000225100013104168",
+				"bik": "AGRNMD2X"
+			},
+			"buyer": {
+				"name": "SRL \"Столица\"",
+				"inn": "1015600005678",
+				"account": "MD72EX000000225198765432",
+				"bik": "EXBMMD22"
+			},
+			"totals": {
+				"amount_without_vat": 1000.00,
+				"vat_amount": 200.00,
+				"total_with_vat": 1200.00
+			}
+		},
+		"items": [
+			{
+				"line_no": 1,
+				"name": "Вино сухое",
+				"unit": "шт",
+				"quantity": 10,
+				"price": 100.00,
+				"vat_rate": "20%",
+				"amount_without_vat": 1000.00,
+				"vat_amount": 200.00,
+				"amount_with_vat": 1200.00
+			}
+		]
+	}`
+
+	var reqPayloads []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		reqPayloads = append(reqPayloads, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{"role": "assistant", "content": mdLLMReply},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(exeDir, "ocr-config.json")
+	cfgJSON := `{
+		"paths": {"input_dir": "./in", "output_dir": "./out", "archive_dir": "./archive"},
+		"ocr": {"profile": "md"},
+		"export": {"mode": "per_file"},
+		"llm": {
+			"enabled": true,
+			"endpoints": [{"name": "e", "kind": "compatible", "base_url": "` + srv.URL + `", "api_key": "k"}],
+			"models": [{"name": "m", "endpoint": "e", "vision": true}],
+			"profiles": [{"task": "документы", "models": ["m"]}]
+		}
+	}`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(cfgJSON), 0o600))
+
+	rc, err := LoadAndResolveConfig(exeDir, CLIOverrides{ConfigPath: cfgPath})
+	require.NoError(t, err)
+	require.Equal(t, "md", rc.Config.OCR.Profile)
+
+	// Переопределение через CLI-флаг --profile auto.
+	autoProf := "auto"
+	rcAuto, err := LoadAndResolveConfig(exeDir, CLIOverrides{ConfigPath: cfgPath, Profile: &autoProf})
+	require.NoError(t, err)
+	require.Equal(t, "auto", rcAuto.Config.OCR.Profile)
+
+	// Некорректный профиль отклоняется.
+	badProf := "invalid-profile"
+	_, err = LoadAndResolveConfig(exeDir, CLIOverrides{ConfigPath: cfgPath, Profile: &badProf})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ocr.profile")
+
+	// Полный прогон runMain с --profile md: system-промпт должен содержать IDNO/IBAN,
+	// а выходной Excel — MDL и НалоговаяНакладная без ошибок валидации РФ-КПП.
+	var stdout, stderr bytes.Buffer
+	code := runMain([]string{"--config", cfgPath, "--profile", "md", "--once", "--no-pause"}, &stdout, &stderr)
+	require.Equal(t, 0, code, "stdout=%s stderr=%s", stdout.String(), stderr.String())
+	require.Contains(t, stdout.String(), "Профиль OCR:  md")
+	require.NotEmpty(t, reqPayloads)
+	require.Contains(t, reqPayloads[0], "IDNO")
+	require.Contains(t, reqPayloads[0], "IBAN")
+
+	xlsxOut := filepath.Join(outDir, "md_invoice.xlsx")
+	require.FileExists(t, xlsxOut)
+	require.FileExists(t, filepath.Join(archDir, "md_invoice.png"))
+
+	wb, err := excelize.OpenFile(xlsxOut)
+	require.NoError(t, err)
+	defer func() { _ = wb.Close() }()
+	regRows, err := wb.GetRows("Реестр документов")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(regRows), 2)
+	rowJoined := strings.Join(regRows[1], "|")
+	require.Contains(t, rowJoined, "MDL")
+	require.Contains(t, rowJoined, "НалоговаяНакладная")
 }

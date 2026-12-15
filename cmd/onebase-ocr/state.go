@@ -26,17 +26,28 @@ type ProcessedEntry struct {
 	Status      string `json:"status"`
 }
 
+// FailedEntry хранит метаданные исходного файла, завершившегося ошибкой при
+// отсутствии (или ошибке записи) error_dir, чтобы не повторять сбой при перезапусках.
+type FailedEntry struct {
+	RelPath     string `json:"rel_path"`
+	Size        int64  `json:"size"`
+	ModTimeNano int64  `json:"mod_time_nano"`
+	FailedAt    string `json:"failed_at"`
+}
+
 type processedStateFile struct {
 	Version int                       `json:"version"`
 	Files   map[string]ProcessedEntry `json:"files"`
+	Failed  map[string]FailedEntry    `json:"failed,omitempty"`
 }
 
-// ProcessedStore ведёт лёгкий учёт обработанных исходников в processed.json,
-// чтобы при повторном запуске без archive_dir не тратить токены на те же файлы.
+// ProcessedStore ведёт лёгкий учёт обработанных и сбойных исходников в processed.json,
+// чтобы при повторном запуске без archive_dir (или при сбое переноса) не тратить токены.
 type ProcessedStore struct {
 	mu      sync.Mutex
 	path    string
 	entries map[string]ProcessedEntry
+	failed  map[string]FailedEntry
 }
 
 // LoadProcessedStore загружает существующий файл состояния или создаёт пустой в памяти.
@@ -44,6 +55,7 @@ func LoadProcessedStore(path string) (*ProcessedStore, error) {
 	st := &ProcessedStore{
 		path:    path,
 		entries: make(map[string]ProcessedEntry),
+		failed:  make(map[string]FailedEntry),
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -61,6 +73,9 @@ func LoadProcessedStore(path string) (*ProcessedStore, error) {
 	}
 	for k, v := range disk.Files {
 		st.entries[k] = v
+	}
+	for k, v := range disk.Failed {
+		st.failed[k] = v
 	}
 	return st, nil
 }
@@ -147,10 +162,53 @@ func (s *ProcessedStore) MarkProcessed(absPath, inputDir, outputFile, status str
 		OutputFile:  outputFile,
 		Status:      status,
 	}
+	delete(s.failed, key)
 
+	return s.saveLocked()
+}
+
+// IsFailed возвращает true, если файл ранее упал с ошибкой и с тех пор не менялся.
+func (s *ProcessedStore) IsFailed(absPath, inputDir string) bool {
+	if s == nil {
+		return false
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return false
+	}
+	key, _ := stateKey(absPath, inputDir)
+	s.mu.Lock()
+	entry, ok := s.failed[key]
+	s.mu.Unlock()
+	return ok && entry.Size == info.Size() && entry.ModTimeNano == info.ModTime().UnixNano()
+}
+
+// MarkFailed сохраняет на диск отпечаток сбойного файла, чтобы watch не зацикливался.
+func (s *ProcessedStore) MarkFailed(absPath, inputDir string, now time.Time) error {
+	if s == nil {
+		return nil
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return err
+	}
+	key, rel := stateKey(absPath, inputDir)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failed[key] = FailedEntry{
+		RelPath:     rel,
+		Size:        info.Size(),
+		ModTimeNano: info.ModTime().UnixNano(),
+		FailedAt:    now.UTC().Format(time.RFC3339),
+	}
+	return s.saveLocked()
+}
+
+func (s *ProcessedStore) saveLocked() error {
 	disk := processedStateFile{
 		Version: 1,
 		Files:   s.entries,
+		Failed:  s.failed,
 	}
 	raw, err := json.MarshalIndent(disk, "", "  ")
 	if err != nil {

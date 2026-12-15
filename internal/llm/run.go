@@ -46,7 +46,17 @@ func (r *Runner) Run(ctx context.Context, task string, req ChatRequest) (ChatRes
 		}
 		tried++
 		r.logf("llm: задача %q → пробую модель %s (%s)", task, rm.Model.Name, rm.Endpoint.Kind)
+		release, lockErr := acquireLocalModel(ctx, rm, r.logf)
+		if lockErr != nil {
+			lastErr = lockErr
+			if ctx.Err() != nil {
+				return ChatResponse{}, ctx.Err()
+			}
+			r.logf("llm: модель %s недоступна (%v) — фолбэк на следующую", rm.Model.Name, lockErr)
+			continue
+		}
 		resp, err := complete(ctx, rm, req)
+		release()
 		if err == nil {
 			r.logf("llm: ответила модель %s", rm.Model.Name)
 			return resp, nil
@@ -90,7 +100,17 @@ func (r *Runner) RunWithTools(ctx context.Context, task string, req ChatRequest,
 		}
 		tried++
 		r.logf("llm: задача %q (tools) → модель %s (%s)", task, rm.Model.Name, rm.Endpoint.Kind)
+		release, lockErr := acquireLocalModel(ctx, rm, r.logf)
+		if lockErr != nil {
+			lastErr = lockErr
+			if ctx.Err() != nil {
+				return ChatResponse{}, ctx.Err()
+			}
+			r.logf("llm: модель %s недоступна (%v) — фолбэк", rm.Model.Name, lockErr)
+			continue
+		}
 		resp, err := completeTools(ctx, httpClient(rm.Endpoint), rm, req, tools, exec, toolRoundLimit(r.cfg))
+		release()
 		if err == nil {
 			r.logf("llm: ответила модель %s (tools)", rm.Model.Name)
 			return resp, nil

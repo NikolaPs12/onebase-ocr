@@ -15,7 +15,7 @@ import (
 func renderPDFToPNGDirRange(ctx context.Context, pdfPath, outDir string, startPage, endPage, targetWidth int) (totalPages int, rendered int, err error) {
 	dpi := 180
 	if targetWidth >= slowPDFRenderWidth {
-		dpi = 240
+		dpi = 300
 	}
 	if pdfinfo, err := exec.LookPath("pdfinfo"); err == nil {
 		if infoOut, ierr := exec.CommandContext(ctx, pdfinfo, pdfPath).CombinedOutput(); ierr == nil {

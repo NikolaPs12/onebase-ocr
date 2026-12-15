@@ -4,6 +4,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -91,7 +92,16 @@ func completeOpenAITools(ctx context.Context, hc *http.Client, rm ResolvedModel,
 			"messages":   messages,
 			"tools":      toolDefs,
 		}
+		applyLocalModelRequestDefaults(rm, req, body)
 		data, err := postJSON(ctx, hc, "openai", url, body, headers, rm.Endpoint.Headers)
+		if err != nil && rm.Endpoint.Kind == KindCompatible {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
+				if stripRejectedCompatibleParams(apiErr.Body, body, req.JSON) {
+					data, err = postJSON(ctx, hc, "openai", url, body, headers, rm.Endpoint.Headers)
+				}
+			}
+		}
 		if err != nil {
 			return ChatResponse{}, err
 		}

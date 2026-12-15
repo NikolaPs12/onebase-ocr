@@ -45,6 +45,7 @@ func init() {
 	ocrCmd.Flags().Bool("two-stage-ocr", false, "двухэтапный режим: специализированный OCR (документы) → разбор в JSON (анализ)")
 	ocrCmd.Flags().Bool("algo", false, "алгоритмический разбор текста в JSON/Excel без второй нейросети (PDF/DOCX/XLSX/TXT вообще без ИИ)")
 	ocrCmd.Flags().Bool("verify-ocr", false, "выполнять повторную OCR-перепроверку документов с ошибками сверки или неподтверждёнными полями")
+	ocrCmd.Flags().String("profile", "", "профиль распознавания документов (ru, md, auto)")
 	ocrCmd.Flags().String("registry", "", "путь к главной Excel-таблице очереди для автоматической регистрации результата со статусом «Загружено»")
 	ocrCmd.Flags().Bool("strict", false, "завершаться с кодом 1 при ошибках сверки или чтения файлов")
 	ocrCmd.Flags().BoolP("quiet", "q", false, "не выводить подробный отчёт в консоль")
@@ -63,9 +64,15 @@ func runOCR(cmd *cobra.Command, args []string) error {
 	twoStageOCR, _ := cmd.Flags().GetBool("two-stage-ocr")
 	algoParse, _ := cmd.Flags().GetBool("algo")
 	verifyOCR, _ := cmd.Flags().GetBool("verify-ocr")
+	profileRaw, _ := cmd.Flags().GetString("profile")
 	registryPath, _ := cmd.Flags().GetString("registry")
 	strict, _ := cmd.Flags().GetBool("strict")
 	quiet, _ := cmd.Flags().GetBool("quiet")
+
+	profile, err := dococr.NormalizeProfile(profileRaw)
+	if err != nil {
+		return err
+	}
 
 	ctx := cmd.Context()
 	if ctx == nil {
@@ -96,6 +103,7 @@ func runOCR(cmd *cobra.Command, args []string) error {
 	}
 
 	rec := dococr.NewRecognizer(runner, dococr.Options{
+		Profile:         profile,
 		TwoStageOCR:     twoStageOCR,
 		AlgoParse:       algoParse,
 		VerifyWithOCR:   verifyOCR,

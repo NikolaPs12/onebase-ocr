@@ -145,21 +145,30 @@ func formatPageWords(words []word) string {
 	})
 
 	var sb strings.Builder
-	lastY := sorted[0].Y
+	prev := sorted[0]
 	for i, w := range sorted {
-		tol := w.FontSize * 0.45
+		tol := math.Max(w.FontSize, prev.FontSize) * 0.45
 		if tol < 3 {
 			tol = 3
 		}
 		if i > 0 {
-			if math.Abs(w.Y-lastY) > tol {
+			if math.Abs(w.Y-prev.Y) > tol {
 				sb.WriteByte('\n')
 			} else {
-				sb.WriteByte(' ')
+				gap := w.X0 - prev.X1
+				tabThresh := math.Max(w.FontSize, prev.FontSize) * 1.5
+				if tabThresh < 10 {
+					tabThresh = 10
+				}
+				if gap > tabThresh {
+					sb.WriteByte('\t')
+				} else {
+					sb.WriteByte(' ')
+				}
 			}
 		}
 		sb.WriteString(w.S)
-		lastY = w.Y
+		prev = w
 	}
 	return strings.TrimSpace(sb.String())
 }

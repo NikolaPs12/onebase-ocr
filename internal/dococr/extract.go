@@ -3,6 +3,7 @@ package dococr
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"encoding/xml"
 	"fmt"
 	"image"
@@ -57,19 +58,85 @@ func detectImageOrPDFMIME(filename string, data []byte) string {
 	return ""
 }
 
+const (
+	maxVisionImagePixels int64 = 40_000_000
+	maxVisionImageDim    int   = 20_000
+)
+
 // normalizeVisionImage преобразует GIF/BMP в PNG, мягко масштабирует слишком мелкие
 // сканы (менее 1200px по длинной стороне) и аккуратно уменьшает слишком крупные
-// изображения (свыше 1800px) через area-averaging без потери штрихов мелкого шрифта.
+// изображения без потери штрихов мелкого шрифта.
 func normalizeVisionImage(mime string, data []byte) (string, []byte) {
-	return normalizeVisionImageWithLimits(mime, data, 1200, 1800)
-}
-
-func normalizeVisionImageWithLimits(mime string, data []byte, minTargetDim, maxDim int) (string, []byte) {
-	img, format, err := image.Decode(bytes.NewReader(data))
+	outMIME, outData, err := normalizeVisionImageChecked(mime, data, 1200, 1800)
 	if err != nil {
 		return mime, data
 	}
+	return outMIME, outData
+}
 
+func normalizeVisionImageWithLimits(mime string, data []byte, minTargetDim, maxDim int) (string, []byte) {
+	outMIME, outData, err := normalizeVisionImageChecked(mime, data, minTargetDim, maxDim)
+	if err != nil {
+		return mime, data
+	}
+	return outMIME, outData
+}
+
+func normalizeVisionImageChecked(mime string, data []byte, minTargetDim, maxDim int) (string, []byte, error) {
+	switch mime {
+	case "image/tiff", "image/heic", "image/heif", "image/avif":
+		return "", nil, fmt.Errorf("формат изображения %s не поддерживается Vision API — конвертируйте файл в PNG или JPEG", mime)
+	case "image/webp":
+		if w, h, ok := parseWebPDimensions(data); ok {
+			if err := checkImageBounds(w, h); err != nil {
+				return "", nil, err
+			}
+		}
+		return mime, data, nil
+	case "image/bmp":
+		bmpImg, bmpErr := decodeSafeBMP(data)
+		if bmpErr != nil {
+			return "", nil, fmt.Errorf("не удалось декодировать BMP для Vision API (используйте несжатый 24/32-bit BMP, PNG или JPEG): %w", bmpErr)
+		}
+		return encodeResizedPNG(bmpImg, "image/png", data, true, minTargetDim, maxDim)
+	}
+
+	// Сначала проверяем IHDR напрямую (защита от бомб даже с усечённым CRC), затем DecodeConfig.
+	if mime == "image/png" {
+		if w, h, ok := parsePNGDimensions(data); ok {
+			if err := checkImageBounds(w, h); err != nil {
+				return "", nil, err
+			}
+		}
+	}
+	// Сначала читаем только заголовок изображения, чтобы защититься от decompression-bomb.
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return mime, data, nil
+	}
+	if err := checkImageBounds(cfg.Width, cfg.Height); err != nil {
+		return "", nil, err
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return mime, data, nil
+	}
+	forcePNG := mime == "image/gif" || format == "gif"
+	return encodeResizedPNG(img, mime, data, forcePNG, minTargetDim, maxDim)
+}
+
+func checkImageBounds(w, h int) error {
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("некорректные размеры изображения: %dx%d", w, h)
+	}
+	if w > maxVisionImageDim || h > maxVisionImageDim || int64(w)*int64(h) > maxVisionImagePixels {
+		return fmt.Errorf("разрешение изображения %dx%d превышает допустимый лимит 40 МП", w, h)
+	}
+	return nil
+}
+
+func encodeResizedPNG(img image.Image, origMIME string, origData []byte, forcePNG bool, minTargetDim, maxDim int) (string, []byte, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	const minUpscaleSource = 200
@@ -105,14 +172,107 @@ func normalizeVisionImageWithLimits(mime string, data []byte, minTargetDim, maxD
 		}
 	}
 
-	// Для изменённых изображений и GIF всегда отдаём PNG без потерь (без JPEG-артефактов вокруг букв).
-	if resized || mime == "image/gif" || format == "gif" || mime == "image/bmp" {
+	// Для изменённых изображений и GIF/BMP всегда отдаём PNG без потерь (без JPEG-артефактов вокруг букв).
+	if resized || forcePNG {
 		var out bytes.Buffer
 		if err := png.Encode(&out, img); err == nil {
-			return "image/png", out.Bytes()
+			return "image/png", out.Bytes(), nil
 		}
 	}
-	return mime, data
+	return origMIME, origData, nil
+}
+
+func parsePNGDimensions(data []byte) (int, int, bool) {
+	if len(data) < 24 || string(data[:8]) != "\x89PNG\r\n\x1a\n" || string(data[12:16]) != "IHDR" {
+		return 0, 0, false
+	}
+	w := binary.BigEndian.Uint32(data[16:20])
+	h := binary.BigEndian.Uint32(data[20:24])
+	if w > 0x7fffffff || h > 0x7fffffff {
+		return maxVisionImageDim + 1, maxVisionImageDim + 1, true
+	}
+	return int(w), int(h), true
+}
+
+func parseWebPDimensions(data []byte) (int, int, bool) {
+	if len(data) < 30 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return 0, 0, false
+	}
+	chunk := string(data[12:16])
+	switch chunk {
+	case "VP8X":
+		if len(data) >= 30 {
+			w := 1 + int(data[24]) | (int(data[25]) << 8) | (int(data[26]) << 16)
+			h := 1 + int(data[27]) | (int(data[28]) << 8) | (int(data[29]) << 16)
+			return w, h, true
+		}
+	case "VP8 ":
+		if len(data) >= 30 && data[23] == 0x9d && data[24] == 0x01 && data[25] == 0x2a {
+			w := int(binary.LittleEndian.Uint16(data[26:28])) & 0x3fff
+			h := int(binary.LittleEndian.Uint16(data[28:30])) & 0x3fff
+			return w, h, true
+		}
+	case "VP8L":
+		if len(data) >= 25 && data[20] == 0x2f {
+			bits := binary.LittleEndian.Uint32(data[21:25])
+			w := int(bits&0x3fff) + 1
+			h := int((bits>>14)&0x3fff) + 1
+			return w, h, true
+		}
+	}
+	return 0, 0, false
+}
+
+func decodeSafeBMP(data []byte) (image.Image, error) {
+	if len(data) < 54 || data[0] != 'B' || data[1] != 'M' {
+		return nil, fmt.Errorf("некорректный заголовок BMP")
+	}
+	pixelOffset := int(binary.LittleEndian.Uint32(data[10:14]))
+	dibSize := binary.LittleEndian.Uint32(data[14:18])
+	if dibSize < 40 || len(data) < 14+int(dibSize) {
+		return nil, fmt.Errorf("неподдерживаемый формат DIB заголовка BMP (%d)", dibSize)
+	}
+	w := int(int32(binary.LittleEndian.Uint32(data[18:22])))
+	rawH := int(int32(binary.LittleEndian.Uint32(data[22:26])))
+	topDown := false
+	h := rawH
+	if h < 0 {
+		topDown = true
+		h = -h
+	}
+	if err := checkImageBounds(w, h); err != nil {
+		return nil, err
+	}
+	bpp := int(binary.LittleEndian.Uint16(data[28:30]))
+	compression := binary.LittleEndian.Uint32(data[30:34])
+	if compression != 0 || (bpp != 24 && bpp != 32) {
+		return nil, fmt.Errorf("поддерживается только несжатый BMP 24/32 bpp (bpp=%d, compression=%d)", bpp, compression)
+	}
+	bytesPerPixel := bpp / 8
+	rowStride := ((w * bpp) + 31) / 32 * 4
+	if pixelOffset < 54 || pixelOffset+rowStride*h > len(data) {
+		return nil, fmt.Errorf("повреждённый размер пиксельных данных BMP")
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for row := 0; row < h; row++ {
+		y := h - 1 - row
+		if topDown {
+			y = row
+		}
+		srcRow := data[pixelOffset+row*rowStride : pixelOffset+(row+1)*rowStride]
+		for x := 0; x < w; x++ {
+			off := x * bytesPerPixel
+			b := srcRow[off]
+			g := srcRow[off+1]
+			r := srcRow[off+2]
+			a := uint8(255)
+			if bytesPerPixel == 4 && srcRow[off+3] != 0 {
+				a = srcRow[off+3]
+			}
+			dst.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: a})
+		}
+	}
+	return dst, nil
 }
 
 // resizeImageArea выполняет усредняющее уменьшение (box/area filter),
@@ -224,6 +384,10 @@ func cropImageBandPNG(data []byte, yStartFrac, yEndFrac float64, minTargetDim in
 	if minTargetDim <= 0 {
 		minTargetDim = 1200
 	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || checkImageBounds(cfg.Width, cfg.Height) != nil {
+		return nil, false
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, false
@@ -329,7 +493,10 @@ func hasZipEntry(zr *zip.Reader, name string) bool {
 }
 
 func extractXLSXPages(data []byte) ([]string, error) {
-	f, err := excelize.OpenReader(bytes.NewReader(data))
+	f, err := excelize.OpenReader(bytes.NewReader(data), excelize.Options{
+		UnzipSizeLimit:    MaxFileSize,
+		UnzipXMLSizeLimit: MaxFileSize,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("чтение Excel: %w", err)
 	}

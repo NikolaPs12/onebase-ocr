@@ -43,11 +43,12 @@ func UserText(s string) Message {
 // ChatRequest — запрос к модели. System выносится отдельно (так требуют и
 // Anthropic, и Gemini); JSON просит провайдера вернуть строгий JSON.
 type ChatRequest struct {
-	System      string
-	Messages    []Message
-	Temperature float64
-	MaxTokens   int  // 0 → берётся из Model.MaxTokens или DefaultMaxTokens
-	JSON        bool // запросить ответ в формате JSON
+	System         string
+	Messages       []Message
+	Temperature    float64
+	HasTemperature bool // true → явно отправлять temperature (включая 0) провайдеру
+	MaxTokens      int  // 0 → берётся из Model.MaxTokens или DefaultMaxTokens
+	JSON           bool // запросить ответ в формате JSON
 }
 
 // HasImages сообщает, нужен ли vision (есть ли хоть одна картинка в запросе).

@@ -34,6 +34,7 @@ type Watcher struct {
 
 	mu       sync.Mutex
 	inFlight map[string]struct{}
+	wg       sync.WaitGroup
 }
 
 // NewWatcher создаёт монитор каталога inboxDir, привязанный к реестру reg.
@@ -121,6 +122,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ocrqueue: создать fsnotify watcher: %w", err)
 	}
+	defer w.wg.Wait()
 	defer func() { _ = fw.Close() }()
 
 	if err := fw.Add(w.InboxDir); err != nil {
@@ -164,6 +166,9 @@ func (w *Watcher) Run(ctx context.Context) error {
 }
 
 func (w *Watcher) handleEventAsync(ctx context.Context, path string) {
+	if ctx.Err() != nil {
+		return
+	}
 	key := normalizePathKey(path)
 	w.mu.Lock()
 	if _, busy := w.inFlight[key]; busy {
@@ -173,7 +178,9 @@ func (w *Watcher) handleEventAsync(ctx context.Context, path string) {
 	w.inFlight[key] = struct{}{}
 	w.mu.Unlock()
 
+	w.wg.Add(1)
 	go func() {
+		defer w.wg.Done()
 		defer func() {
 			w.mu.Lock()
 			delete(w.inFlight, key)
@@ -260,7 +267,10 @@ func waitForCompleteXLSX(ctx context.Context, path string, stabilityDelay, timeo
 }
 
 func isReadableXLSX(path string) bool {
-	f, err := excelize.OpenFile(path)
+	f, err := excelize.OpenFile(path, excelize.Options{
+		UnzipSizeLimit:    32 << 20,
+		UnzipXMLSizeLimit: 32 << 20,
+	})
 	if err != nil {
 		return false
 	}

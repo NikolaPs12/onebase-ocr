@@ -48,7 +48,7 @@ func completeGemini(ctx context.Context, hc *http.Client, rm ResolvedModel, req 
 	}
 
 	genCfg := map[string]any{"maxOutputTokens": maxTokens(rm.Model, req)}
-	if req.Temperature > 0 {
+	if req.HasTemperature || req.Temperature > 0 {
 		genCfg["temperature"] = req.Temperature
 	}
 	if req.JSON {

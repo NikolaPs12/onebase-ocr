@@ -14,23 +14,23 @@
       "name": "glm-ocr",
       "endpoint": "lmstudio",
       "vision": true,
-      "max_tokens": 4096
+      "max_tokens": 8192
     },
     {
-      "name": "gemma-4-e2b-uncensored-hauhaucs-aggressive",
+      "name": "local-instruct-model",
       "endpoint": "lmstudio",
-      "vision": true,
-      "max_tokens": 4096
+      "vision": false,
+      "max_tokens": 8192
     }
   ],
   "profiles": [
     {
       "task": "документы",
-      "models": ["glm-ocr", "gemma-4-e2b-uncensored-hauhaucs-aggressive"]
+      "models": ["glm-ocr"]
     },
     {
       "task": "анализ",
-      "models": ["gemma-4-e2b-uncensored-hauhaucs-aggressive"]
+      "models": ["local-instruct-model"]
     }
   ],
   "default_profile": "документы"

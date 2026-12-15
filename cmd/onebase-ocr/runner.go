@@ -21,19 +21,22 @@ type fileStamp struct {
 
 // RunSummary содержит статистику одного прогона обработки документов.
 type RunSummary struct {
-	Found       int
-	Processed   int
-	OK          int
-	Warnings    int
-	StatusErrs  int
-	Failed      int
-	Outputs     []string
-	Interrupted bool
+	Found             int
+	Processed         int
+	OK                int
+	Warnings          int
+	StatusErrs        int
+	Rejected          int
+	Failed            int
+	Outputs           []string
+	DiagnosticOutputs []string
+	Interrupted       bool
 }
 
-// HasErrors возвращает true, если были ошибки чтения/распознавания или документы со StatusErrors.
+// HasErrors возвращает true, если были ошибки чтения/распознавания, документы со StatusErrors
+// или документы, отклонённые строгой проверкой (strict=true).
 func (s RunSummary) HasErrors() bool {
-	return s.Failed > 0 || s.StatusErrs > 0
+	return s.Failed > 0 || s.StatusErrs > 0 || s.Rejected > 0
 }
 
 // Processor управляет сбором, распознаванием, экспортом и перемещением документов.
@@ -65,19 +68,31 @@ func NewProcessor(cfg ResolvedConfig, client dococr.LLMClient, out, errOut io.Wr
 	}
 
 	var store *ProcessedStore
-	if cfg.UseStateFile {
-		st, err := LoadProcessedStore(cfg.StateFile)
-		if err != nil {
-			return nil, err
+	statePath := cfg.StateFile
+	if !cfg.UseStateFile && !cfg.InputIsFile && cfg.Config.Paths.OutputDir != "" {
+		if statePath == "" {
+			statePath = filepath.Join(cfg.Config.Paths.OutputDir, "processed.json")
 		}
-		store = st
+	}
+	if cfg.UseStateFile || statePath != "" {
+		if statePath != "" {
+			_ = os.MkdirAll(filepath.Dir(statePath), 0o750)
+			st, err := LoadProcessedStore(statePath)
+			if err != nil {
+				return nil, err
+			}
+			store = st
+		}
 	}
 
 	rec := dococr.NewRecognizer(client, dococr.Options{
+		Profile:         cfg.Config.OCR.Profile,
 		ForceVision:     cfg.Config.OCR.ForceVision,
 		HybridPDFVision: cfg.Config.OCR.HybridPDF,
 		TwoStageOCR:     cfg.Config.OCR.TwoStageOCR,
 		VerifyWithOCR:   cfg.Config.OCR.VerifyOCR,
+		AlgoParse:       cfg.Config.OCR.AlgoParse,
+		OCRQuality:      cfg.Config.OCR.Quality,
 	})
 
 	return &Processor{
@@ -234,6 +249,9 @@ func (p *Processor) isCachedFailure(path string) bool {
 	if p.cfg.Config.Paths.ErrorDir != "" && !sameDir(p.cfg.Config.Paths.ErrorDir, p.cfg.Config.Paths.InputDir) {
 		return false
 	}
+	if p.store != nil && p.store.IsFailed(path, p.cfg.Config.Paths.InputDir) {
+		return true
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return false
@@ -246,7 +264,7 @@ func (p *Processor) isCachedFailure(path string) bool {
 
 func (p *Processor) rememberFailure(path string) {
 	if p.cfg.Config.Paths.ErrorDir != "" && !sameDir(p.cfg.Config.Paths.ErrorDir, p.cfg.Config.Paths.InputDir) {
-		return
+		// rememberFailure вызывается и при ошибке переноса в error_dir.
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -255,15 +273,70 @@ func (p *Processor) rememberFailure(path string) {
 	p.fileMu.Lock()
 	p.failedCache[path] = fileStamp{size: info.Size(), modNano: info.ModTime().UnixNano()}
 	p.fileMu.Unlock()
+	if p.store != nil {
+		_ = p.store.MarkFailed(path, p.cfg.Config.Paths.InputDir, p.now())
+	}
 }
 
 type itemOutcome struct {
-	path       string
-	outPath    string
-	doc        *dococr.Document
-	err        error
-	strictFail bool
-	done       bool
+	path         string
+	outPath      string
+	diagPath     string
+	doc          *dococr.Document
+	err          error
+	strictFail   bool
+	rejectReason string
+	done         bool
+}
+
+// isApprovedForImport определяет, допускается ли распознанный документ к автоматическому импорту.
+// При strict=true допускаются только документы со статусом StatusOK.
+func isApprovedForImport(doc *dococr.Document, strict bool) (ok bool, reason string) {
+	if doc == nil {
+		return false, "документ не распознан"
+	}
+	if !strict || doc.ValidationStatus == dococr.StatusOK {
+		return true, ""
+	}
+
+	statusTitle := string(doc.ValidationStatus)
+	switch doc.ValidationStatus {
+	case dococr.StatusWarnings:
+		statusTitle = "Требует проверки"
+	case dococr.StatusErrors:
+		statusTitle = "Ошибки сверки"
+	}
+
+	if len(doc.Warnings) == 0 {
+		return false, fmt.Sprintf("отклонён (%s)", statusTitle)
+	}
+
+	const maxSummaryWarnings = 5
+	var parts []string
+	for _, sev := range []dococr.WarningSeverity{dococr.SeverityError, dococr.SeverityWarn, dococr.SeverityInfo} {
+		for _, w := range doc.Warnings {
+			if w.Severity != sev {
+				continue
+			}
+			msg := strings.TrimSpace(w.Message)
+			if msg == "" {
+				msg = w.Code
+			} else if w.Code != "" {
+				msg = fmt.Sprintf("[%s] %s", w.Code, msg)
+			}
+			parts = append(parts, msg)
+			if len(parts) >= maxSummaryWarnings {
+				break
+			}
+		}
+		if len(parts) >= maxSummaryWarnings {
+			break
+		}
+	}
+	if len(doc.Warnings) > len(parts) {
+		parts = append(parts, fmt.Sprintf("и ещё %d замечаний", len(doc.Warnings)-len(parts)))
+	}
+	return false, fmt.Sprintf("отклонён (%s): %s", statusTitle, strings.Join(parts, "; "))
 }
 
 func (p *Processor) processFiles(stopCtx, workCtx context.Context, files []string) (RunSummary, error) {
@@ -326,8 +399,10 @@ func (p *Processor) processFiles(stopCtx, workCtx context.Context, files []strin
 	}
 
 	var batchDocs []*dococr.Document
+	var batchRejected []dococr.RejectedDocument
 	var batchErrors []dococr.FileError
 	var completedOutputs []string
+	var diagnosticOutputs []string
 
 	for _, o := range outcomes {
 		if !o.done {
@@ -348,14 +423,26 @@ func (p *Processor) processFiles(stopCtx, workCtx context.Context, files []strin
 			case dococr.StatusErrors:
 				summary.StatusErrs++
 			}
-			batchDocs = append(batchDocs, o.doc)
+			if o.strictFail {
+				summary.Rejected++
+				batchRejected = append(batchRejected, dococr.RejectedDocument{
+					Document: o.doc,
+					Reason:   o.rejectReason,
+				})
+			} else {
+				batchDocs = append(batchDocs, o.doc)
+			}
+		}
+		if o.diagPath != "" {
+			diagnosticOutputs = append(diagnosticOutputs, o.diagPath)
 		}
 	}
 
-	if !isPerFile && (len(batchDocs) > 0 || len(batchErrors) > 0) {
+	if !isPerFile && (len(batchDocs) > 0 || len(batchRejected) > 0 || len(batchErrors) > 0) {
 		batchRes := &dococr.BatchResult{
 			Documents: batchDocs,
 			Errors:    batchErrors,
+			Rejected:  batchRejected,
 		}
 		xlsxPath, err := p.exportBatch(batchRes)
 		if err != nil {
@@ -374,6 +461,7 @@ func (p *Processor) processFiles(stopCtx, workCtx context.Context, files []strin
 
 	if isPerFile {
 		summary.Outputs = collectPerFileOutputs(outcomes)
+		summary.DiagnosticOutputs = diagnosticOutputs
 	} else {
 		summary.Outputs = completedOutputs
 	}
@@ -402,10 +490,11 @@ func (p *Processor) processSingleFile(workCtx context.Context, num, total int, p
 		return itemOutcome{path: path, err: err, done: true}
 	}
 
-	strictFail := p.cfg.Config.Export.Strict && doc.ValidationStatus == dococr.StatusErrors
-	p.logDocResult(doc, strictFail)
+	approved, rejectReason := isApprovedForImport(doc, p.cfg.Config.Export.Strict)
+	strictFail := !approved
+	p.logDocResult(doc, strictFail, rejectReason)
 
-	var outPath string
+	var outPath, diagPath string
 	if exportImmediately {
 		if !strictFail {
 			exported, exportErr := p.exportPerFile(path, doc)
@@ -415,26 +504,35 @@ func (p *Processor) processSingleFile(workCtx context.Context, num, total int, p
 				return itemOutcome{path: path, doc: doc, err: exportErr, done: true}
 			}
 			outPath = exported
+		} else {
+			diag, diagErr := p.exportRejectedDiagnostic(path, doc, rejectReason)
+			if diagErr != nil {
+				p.errLogf("  [warn] %s: не удалось сохранить диагностику: %v", filepath.Base(path), diagErr)
+			} else {
+				diagPath = diag
+			}
 		}
 		p.finalizeSourceFile(path, strictFail, outPath, doc)
 	}
 
 	return itemOutcome{
-		path:       path,
-		outPath:    outPath,
-		doc:        doc,
-		strictFail: strictFail,
-		done:       true,
+		path:         path,
+		outPath:      outPath,
+		diagPath:     diagPath,
+		doc:          doc,
+		strictFail:   strictFail,
+		rejectReason: rejectReason,
+		done:         true,
 	}
 }
 
-func (p *Processor) logDocResult(doc *dococr.Document, strictFail bool) {
+func (p *Processor) logDocResult(doc *dococr.Document, strictFail bool, rejectReason string) {
 	if doc == nil {
 		return
 	}
 	tag := string(doc.ValidationStatus)
 	if strictFail {
-		tag = "strict-error"
+		tag = "strict-rejected"
 	}
 	p.logf("  [%s] %s | %s №%s от %s | %s | %s %s (замечаний: %d)",
 		tag,
@@ -447,9 +545,46 @@ func (p *Processor) logDocResult(doc *dococr.Document, strictFail bool) {
 		doc.Header.Currency,
 		len(doc.Warnings),
 	)
+	if strictFail && rejectReason != "" {
+		p.logf("      причина отклонения: %s", rejectReason)
+	}
 	for _, w := range doc.Warnings {
 		p.logf("      - [%s] %s: %s", w.Severity, w.Code, w.Message)
 	}
+}
+
+func fileStem(srcPath string) string {
+	base := filepath.Base(srcPath)
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		return "document"
+	}
+	return stem
+}
+
+func writeExportPair(xlsxPath string, xlsxBytes []byte, jsonPath string, jsonPayload any) error {
+	if err := writeFileAtomic(xlsxPath, xlsxBytes); err != nil {
+		_ = os.Remove(xlsxPath)
+		if jsonPath != "" {
+			_ = os.Remove(jsonPath)
+		}
+		return fmt.Errorf("не удалось записать %q: %w", xlsxPath, err)
+	}
+
+	if jsonPath != "" {
+		raw, err := json.MarshalIndent(jsonPayload, "", "  ")
+		if err != nil {
+			_ = os.Remove(jsonPath)
+			_ = os.Remove(xlsxPath)
+			return fmt.Errorf("ошибка сериализации JSON: %w", err)
+		}
+		if err := writeFileAtomic(jsonPath, raw); err != nil {
+			_ = os.Remove(jsonPath)
+			_ = os.Remove(xlsxPath)
+			return fmt.Errorf("не удалось записать %q: %w", jsonPath, err)
+		}
+	}
+	return nil
 }
 
 func (p *Processor) exportPerFile(srcPath string, doc *dococr.Document) (string, error) {
@@ -458,39 +593,53 @@ func (p *Processor) exportPerFile(srcPath string, doc *dococr.Document) (string,
 		return "", fmt.Errorf("ошибка генерации Excel: %w", err)
 	}
 
-	base := filepath.Base(srcPath)
-	stem := strings.TrimSuffix(base, filepath.Ext(base))
-	if stem == "" {
-		stem = "document"
-	}
-
-	xlsxPath, jsonPath, err := reserveUniqueOutputPair(&p.fileMu, p.cfg.Config.Paths.OutputDir, stem, p.cfg.Config.Export.WriteJSON)
+	xlsxPath, jsonPath, err := reserveUniqueOutputPair(&p.fileMu, p.cfg.Config.Paths.OutputDir, fileStem(srcPath), p.cfg.Config.Export.WriteJSON)
 	if err != nil {
 		return "", err
 	}
 
-	if err := writeFileAtomic(xlsxPath, xlsxBytes); err != nil {
-		_ = os.Remove(xlsxPath)
-		if jsonPath != "" {
-			_ = os.Remove(jsonPath)
-		}
-		return "", fmt.Errorf("не удалось записать %q: %w", xlsxPath, err)
+	if err := writeExportPair(xlsxPath, xlsxBytes, jsonPath, doc); err != nil {
+		return "", err
 	}
 	p.logf("  -> Excel: %s", xlsxPath)
-
-	if p.cfg.Config.Export.WriteJSON && jsonPath != "" {
-		raw, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			_ = os.Remove(jsonPath)
-			return "", fmt.Errorf("ошибка сериализации JSON: %w", err)
-		}
-		if err := writeFileAtomic(jsonPath, raw); err != nil {
-			_ = os.Remove(jsonPath)
-			return "", fmt.Errorf("не удалось записать %q: %w", jsonPath, err)
-		}
+	if jsonPath != "" {
 		p.logf("  -> JSON:  %s", jsonPath)
 	}
+	return xlsxPath, nil
+}
 
+func (p *Processor) exportRejectedDiagnostic(srcPath string, doc *dococr.Document, reason string) (string, error) {
+	diagRes := &dococr.BatchResult{
+		Rejected: []dococr.RejectedDocument{{
+			Document: doc,
+			Reason:   reason,
+		}},
+	}
+	xlsxBytes, err := dococr.ExportExcel(diagRes)
+	if err != nil {
+		return "", fmt.Errorf("ошибка генерации диагностического Excel: %w", err)
+	}
+
+	diagDir := p.cfg.Config.Paths.ErrorDir
+	if diagDir == "" || sameDir(diagDir, p.cfg.Config.Paths.InputDir) {
+		diagDir = filepath.Join(p.cfg.Config.Paths.OutputDir, "diagnostics")
+	}
+	if err := os.MkdirAll(diagDir, 0o750); err != nil {
+		return "", fmt.Errorf("не удалось создать каталог диагностики %q: %w", diagDir, err)
+	}
+
+	xlsxPath, jsonPath, err := reserveUniquePairWithExt(&p.fileMu, diagDir, fileStem(srcPath), ".diagnostic.xlsx", ".diagnostic.json", p.cfg.Config.Export.WriteJSON)
+	if err != nil {
+		return "", err
+	}
+
+	if err := writeExportPair(xlsxPath, xlsxBytes, jsonPath, diagRes.Rejected[0]); err != nil {
+		return "", err
+	}
+	p.logf("  -> Диагностика: %s", xlsxPath)
+	if jsonPath != "" {
+		p.logf("  -> Диагн.JSON: %s", jsonPath)
+	}
 	return xlsxPath, nil
 }
 
@@ -506,25 +655,11 @@ func (p *Processor) exportBatch(res *dococr.BatchResult) (string, error) {
 		return "", err
 	}
 
-	if err := writeFileAtomic(xlsxPath, xlsxBytes); err != nil {
-		_ = os.Remove(xlsxPath)
-		if jsonPath != "" {
-			_ = os.Remove(jsonPath)
-		}
-		return "", fmt.Errorf("не удалось записать %q: %w", xlsxPath, err)
+	if err := writeExportPair(xlsxPath, xlsxBytes, jsonPath, res); err != nil {
+		return "", err
 	}
 	p.logf("Сводный Excel-отчёт сохранён: %s", xlsxPath)
-
-	if p.cfg.Config.Export.WriteJSON && jsonPath != "" {
-		raw, err := json.MarshalIndent(res, "", "  ")
-		if err != nil {
-			_ = os.Remove(jsonPath)
-			return "", fmt.Errorf("ошибка сериализации JSON: %w", err)
-		}
-		if err := writeFileAtomic(jsonPath, raw); err != nil {
-			_ = os.Remove(jsonPath)
-			return "", fmt.Errorf("не удалось записать %q: %w", jsonPath, err)
-		}
+	if jsonPath != "" {
 		p.logf("Сводный JSON-отчёт сохранён:  %s", jsonPath)
 	}
 
@@ -578,8 +713,8 @@ func (p *Processor) finalizeSourceFile(srcPath string, isFailed bool, outputFile
 }
 
 func (p *Processor) printSummary(s RunSummary) {
-	p.logf("Итого: обработано %d из %d (OK: %d, замечания: %d, ошибки сверки: %d, сбои: %d)",
-		s.Processed, s.Found, s.OK, s.Warnings, s.StatusErrs, s.Failed)
+	p.logf("Итого: обработано %d из %d (OK: %d, требует проверки: %d, ошибки сверки: %d, отклонено strict: %d, сбои: %d)",
+		s.Processed, s.Found, s.OK, s.Warnings, s.StatusErrs, s.Rejected, s.Failed)
 	if s.Interrupted {
 		p.logf("Обработка остановлена по сигналу завершения после текущего документа.")
 	}

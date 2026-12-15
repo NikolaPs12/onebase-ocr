@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -115,9 +116,18 @@ func runOCRWatch(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
+	srv, srvReg, err := ui.NewOfflineServer(proj, db)
+	if err != nil {
+		return fmt.Errorf("init offline runtime: %w", err)
+	}
+	defer srv.Close()
+
+	var runMu sync.Mutex
 	handler := func(callCtx context.Context, entry ocrqueue.Entry) (string, error) {
 		fileParams := map[string]string{fileParam: entry.FilePath}
-		msgs, runErr, callErr := ui.RunProcessorOffline(callCtx, proj, db, procName, strParams, fileParams)
+		runMu.Lock()
+		msgs, runErr, callErr := srv.RunProcessor(callCtx, srvReg, procName, strParams, fileParams, nil)
+		runMu.Unlock()
 		if callErr != nil {
 			return "", callErr
 		}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ivantit66/onebase/internal/dococr"
 	"github.com/ivantit66/onebase/internal/llm"
 )
 
@@ -49,10 +50,13 @@ type ScanConfig struct {
 
 // OCRConfig управляет параметрами распознавания документов.
 type OCRConfig struct {
-	ForceVision bool `json:"force_vision"`
-	HybridPDF   bool `json:"hybrid_pdf"`
-	TwoStageOCR bool `json:"two_stage_ocr,omitempty"`
-	VerifyOCR   bool `json:"verify_ocr,omitempty"`
+	Profile     string `json:"profile,omitempty"`
+	ForceVision bool   `json:"force_vision"`
+	HybridPDF   bool   `json:"hybrid_pdf"`
+	TwoStageOCR bool   `json:"two_stage_ocr,omitempty"`
+	VerifyOCR   bool   `json:"verify_ocr,omitempty"`
+	AlgoParse   bool   `json:"algo_parse,omitempty"`
+	Quality     string `json:"quality,omitempty"`
 }
 
 // ExportConfig задаёт режим формирования отчётов и строгость сверки.
@@ -78,10 +82,13 @@ type CLIOverrides struct {
 	Mode            *string
 	WriteJSON       *bool
 	Strict          *bool
+	Profile         *string
 	ForceVision     *bool
 	HybridPDF       *bool
 	TwoStageOCR     *bool
 	VerifyOCR       *bool
+	AlgoParse       *bool
+	OCRQuality      *string
 }
 
 // ResolvedConfig содержит готовую к запуску конфигурацию с абсолютными путями.
@@ -184,6 +191,17 @@ func LoadAndResolveConfig(exeDir string, ov CLIOverrides) (ResolvedConfig, error
 	if cfg.Export.Mode != modePerFile && cfg.Export.Mode != modeBatch {
 		return ResolvedConfig{}, fmt.Errorf("неизвестный режим export.mode %q (ожидается %q или %q)", cfg.Export.Mode, modePerFile, modeBatch)
 	}
+	cfg.OCR.Quality = strings.ToLower(strings.TrimSpace(cfg.OCR.Quality))
+	switch cfg.OCR.Quality {
+	case "", "fast", "medium", "slow":
+	default:
+		return ResolvedConfig{}, fmt.Errorf("неизвестный режим качества ocr.quality %q (допустимо: fast, medium, slow)", cfg.OCR.Quality)
+	}
+	normProfile, profErr := dococr.NormalizeProfile(cfg.OCR.Profile)
+	if profErr != nil {
+		return ResolvedConfig{}, fmt.Errorf("некорректный профиль ocr.profile: %w", profErr)
+	}
+	cfg.OCR.Profile = normProfile
 
 	inputIsFile := false
 	if info, err := os.Stat(cfg.Paths.InputDir); err == nil && !info.IsDir() {
@@ -197,11 +215,11 @@ func LoadAndResolveConfig(exeDir string, ov CLIOverrides) (ResolvedConfig, error
 	if err != nil {
 		return ResolvedConfig{}, err
 	}
-	if err := validateLLMConfig(llmCfg, cfg.OCR.TwoStageOCR); err != nil {
+	if err := validateLLMConfig(llmCfg, cfg.OCR.TwoStageOCR && !cfg.OCR.AlgoParse); err != nil {
 		return ResolvedConfig{}, err
 	}
 
-	useState := !inputIsFile && (cfg.Paths.ArchiveDir == "" || sameDir(cfg.Paths.ArchiveDir, cfg.Paths.InputDir))
+	useState := !inputIsFile
 	stateFile := cfg.Paths.StateFile
 	if useState && stateFile == "" {
 		stateFile = filepath.Join(cfg.Paths.OutputDir, "processed.json")
@@ -318,6 +336,15 @@ func applyCLIOverrides(cfg *Config, ov CLIOverrides) error {
 	}
 	if ov.VerifyOCR != nil {
 		cfg.OCR.VerifyOCR = *ov.VerifyOCR
+	}
+	if ov.AlgoParse != nil {
+		cfg.OCR.AlgoParse = *ov.AlgoParse
+	}
+	if ov.OCRQuality != nil {
+		cfg.OCR.Quality = *ov.OCRQuality
+	}
+	if ov.Profile != nil {
+		cfg.OCR.Profile = *ov.Profile
 	}
 	return nil
 }

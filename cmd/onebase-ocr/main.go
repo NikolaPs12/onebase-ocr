@@ -40,6 +40,9 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 		hybridPDFFlag   bool
 		twoStageFlag    bool
 		verifyOCRFlag   bool
+		algoFlag        bool
+		ocrQualityFlag  string
+		profileFlag     string
 		quietFlag       bool
 		noPauseFlag     bool
 		pauseFlag       bool
@@ -60,11 +63,14 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&pollFlag, "poll-interval", defaultPollSec, "интервал опроса папки в режиме watch (сек)")
 	fs.StringVar(&modeFlag, "mode", modePerFile, "режим экспорта Excel: per_file или batch")
 	fs.BoolVar(&writeJSONFlag, "write-json", false, "сохранять структурированный .json рядом с .xlsx")
-	fs.BoolVar(&strictFlag, "strict", false, "считать документы с StatusErrors ошибочными (перенос в error_dir и код выхода 1)")
+	fs.BoolVar(&strictFlag, "strict", false, "допускать к импорту только документы со StatusOK (отклонять StatusWarnings/StatusErrors, код выхода 1)")
 	fs.BoolVar(&forceVisionFlag, "force-vision", false, "принудительно отправлять PDF в Vision даже при наличии текстового слоя")
 	fs.BoolVar(&hybridPDFFlag, "hybrid-pdf", false, "для векторных PDF передавать и текст, и PDF в Vision")
 	fs.BoolVar(&twoStageFlag, "two-stage-ocr", false, "двухэтапный режим: OCR (документы) -> JSON (анализ)")
 	fs.BoolVar(&verifyOCRFlag, "verify-ocr", false, "повторная OCR-перепроверка при ошибках сверки или неподтверждённых полях")
+	fs.BoolVar(&algoFlag, "algo", false, "алгоритмический разбор в JSON/Excel без второй нейросети")
+	fs.StringVar(&ocrQualityFlag, "ocr-quality", "", "качество и разрешение обработки: fast, medium, slow")
+	fs.StringVar(&profileFlag, "profile", "", "профиль распознавания документов: ru, md, auto")
 	fs.BoolVar(&quietFlag, "quiet", false, "не выводить подробный прогресс и логи фолбэка")
 	fs.BoolVar(&noPauseFlag, "no-pause", false, "не ждать нажатия Enter при ошибке")
 	fs.BoolVar(&pauseFlag, "pause", false, "ждать нажатия Enter перед завершением")
@@ -127,6 +133,12 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 			ov.TwoStageOCR = &twoStageFlag
 		case "verify-ocr":
 			ov.VerifyOCR = &verifyOCRFlag
+		case "algo":
+			ov.AlgoParse = &algoFlag
+		case "ocr-quality":
+			ov.OCRQuality = &ocrQualityFlag
+		case "profile":
+			ov.Profile = &profileFlag
 		}
 	})
 
@@ -243,13 +255,16 @@ func printStartupBanner(w io.Writer, rc ResolvedConfig) {
 	}
 	_, _ = fmt.Fprintf(w, "Входящие:     %s\n", rc.Config.Paths.InputDir)
 	_, _ = fmt.Fprintf(w, "Готовые:      %s (режим: %s)\n", rc.Config.Paths.OutputDir, rc.Config.Export.Mode)
-	if rc.Config.Paths.ArchiveDir != "" && !rc.UseStateFile {
+	if rc.Config.Paths.ArchiveDir != "" {
 		_, _ = fmt.Fprintf(w, "Архив:        %s\n", rc.Config.Paths.ArchiveDir)
 	} else if rc.UseStateFile {
 		_, _ = fmt.Fprintf(w, "Архив:        не задан (защита от повторов: %s)\n", rc.StateFile)
 	}
 	if rc.Config.Paths.ErrorDir != "" {
 		_, _ = fmt.Fprintf(w, "Ошибки:       %s\n", rc.Config.Paths.ErrorDir)
+	}
+	if rc.Config.OCR.Profile != "" {
+		_, _ = fmt.Fprintf(w, "Профиль OCR:  %s\n", rc.Config.OCR.Profile)
 	}
 	_, _ = fmt.Fprintf(w, "LLM-профиль:  %s\n", rc.LLMSource)
 }
